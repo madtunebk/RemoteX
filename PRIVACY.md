@@ -13,6 +13,7 @@ Last updated: 2026-12-11
 
 ## Terms of Use & Disclaimer
 
-- RemoteX is an independent, unofficial open-source project licensed under the [MIT License](LICENSE).
+- RemoteX is an independent, unofficial source-available project licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+- Personal and non-commercial use, modification, and redistribution (with attribution and license preserved) are permitted. Commercial use, resale, or ad monetization without written permission from the author is prohibited.
 - RemoteX is **not** affiliated with, endorsed by, or connected to Philips or TP Vision. All product names and trademarks belong to their respective owners.
 - The software is provided **"as is"**, without warranty of any kind.

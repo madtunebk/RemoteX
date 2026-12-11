@@ -2,7 +2,7 @@
 
 A fast, lightweight, native Rust (`egui`) remote control for **Philips Smart TVs & Android TVs** supporting **JointSpace v6** — running on **Android** and **Desktop** (Linux / Windows) with **zero ADB** and **zero Gradle**.
 
-> **Disclaimer:** This is an unofficial open-source project and is not affiliated with, endorsed by, or connected to Philips or TP Vision.
+> **Disclaimer:** This is an unofficial source-available project and is not affiliated with, endorsed by, or connected to Philips or TP Vision.
 
 ## Features
 
@@ -50,4 +50,4 @@ cargo test
 
 ## License
 
-[MIT](LICENSE)
+[PolyForm Noncommercial License 1.0.0](LICENSE) — free for personal and non-commercial use. Commercial use, resale, or ad monetization requires written permission from the author.

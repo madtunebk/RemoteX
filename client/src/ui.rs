@@ -1156,7 +1156,7 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
             body(
                 ui,
                 &format!(
-                    "RemoteX v{} — Fast native remote control for Philips JointSpace v6 TVs.\nLicensed under the MIT License.",
+                    "RemoteX v{} — Fast native remote control for Philips JointSpace v6 TVs.\nLicensed under PolyForm Noncommercial 1.0.0 (source-available, personal/non-commercial use).",
                     env!("CARGO_PKG_VERSION")
                 ),
             );
@@ -1173,7 +1173,8 @@ All network communication stays strictly on your local Wi-Fi network between thi
             section_label(ui, "Terms of Use & Disclaimer");
             body(
                 ui,
-                "RemoteX is an independent, unofficial open-source project and is not affiliated with, endorsed by, or connected to Philips or TP Vision. All trademarks belong to their respective owners.\n\n\
+                "RemoteX is an independent, unofficial source-available project and is not affiliated with, endorsed by, or connected to Philips or TP Vision. All trademarks belong to their respective owners.\n\n\
+Free for personal, non-commercial use. Commercial exploitation, resale, or ad monetization without the author's written permission is prohibited.\n\n\
 This software is provided \"as is\", without warranty of any kind. You are responsible for ensuring you have permission to control devices on your local network.",
             );
         });
