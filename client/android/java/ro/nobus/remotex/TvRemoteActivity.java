@@ -1,6 +1,7 @@
 package ro.nobus.remotex;
 
 import android.app.NativeActivity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -9,8 +10,10 @@ import android.graphics.Matrix;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.Log;
-import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -76,22 +79,28 @@ public class TvRemoteActivity extends NativeActivity {
         }
     }
 
-    /** Called from Rust via JNI for subtle tactile feedback on button taps (no VIBRATE permission). */
+    /** Called from Rust via JNI for crisp tactile feedback on button taps. */
+    @SuppressWarnings("deprecation")
     public void hapticTap() {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Window w = getWindow();
-                    if (w == null) return;
-                    View decor = w.getDecorView();
-                    if (decor != null) {
-                        decor.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                    }
-                } catch (Exception ignored) {
-                }
+        try {
+            Vibrator vib;
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                vib = (vm != null) ? vm.getDefaultVibrator() : null;
+            } else {
+                vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
             }
-        });
+            if (vib == null || !vib.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 29) {
+                vib.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK));
+            } else if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(VibrationEffect.createOneShot(18, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vib.vibrate(18);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "hapticTap failed", e);
+        }
     }
 
     /**
