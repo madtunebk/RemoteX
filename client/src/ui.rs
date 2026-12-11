@@ -1263,23 +1263,9 @@ fn settings_tab(
         pill_ex(&mut c[1], pal, &ver, pal.btn, h, 13.5, false);
     });
 
-    let proto = if s.cfg.secure { "HTTPS" } else { "HTTP" };
-    let mac_note = if s.cfg.mac.is_empty() {
-        String::new()
-    } else {
-        format!("  ·  {}", s.cfg.mac)
-    };
-    ui.label(
-        RichText::new(format!(
-            "TV: {}:{} ({proto}){mac_note}",
-            s.cfg.host, s.cfg.port
-        ))
-        .size(12.5)
-        .color(Color32::from_gray(160)),
-    );
     ui.label(
         RichText::new(
-            "Local LAN only · Zero data collected · Unofficial Philips JointSpace v6 remote",
+            "Local Wi-Fi only · Zero data collected · Unofficial Philips JointSpace v6 remote",
         )
         .size(11.0)
         .color(Color32::from_gray(125)),
