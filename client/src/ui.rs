@@ -413,6 +413,7 @@ enum SettingsView {
     Main,
     QuickApps,
     Appearance,
+    Legal,
 }
 
 /// Height for one weight unit so `weights` rows (plus gaps) exactly fill the free height.
@@ -1122,6 +1123,62 @@ fn section_label(ui: &mut Ui, text: &str) {
     );
 }
 
+/// Dedicated Privacy Policy, Terms of Use & App Info page inside Settings.
+fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui(vec2(92.0, 38.0), |ui| {
+            if pill_ex(ui, pal, "< Back", pal.btn, 38.0, 15.0, true).clicked() {
+                s.settings_view = SettingsView::Main;
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Privacy & Terms")
+                .size(19.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
+    });
+    ui.add_space(6.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            let body = |ui: &mut Ui, txt: &str| {
+                ui.label(
+                    RichText::new(txt)
+                        .size(14.0)
+                        .color(Color32::from_gray(205)),
+                );
+            };
+
+            section_label(ui, "About RemoteX");
+            body(
+                ui,
+                &format!(
+                    "RemoteX v{} — Fast native remote control for Philips JointSpace v6 TVs.\nLicensed under the MIT License.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
+            ui.add_space(8.0);
+
+            section_label(ui, "Privacy Policy");
+            body(
+                ui,
+                "RemoteX does not collect, transmit, sell, or share any personal data, analytics, telemetry, or crash reports. There are no ads, accounts, or cloud servers.\n\n\
+All network communication stays strictly on your local Wi-Fi network between this device and your TV. Pairing keys, favorite apps, and theme preferences are stored locally on your device only.",
+            );
+            ui.add_space(8.0);
+
+            section_label(ui, "Terms of Use & Disclaimer");
+            body(
+                ui,
+                "RemoteX is an independent, unofficial open-source project and is not affiliated with, endorsed by, or connected to Philips or TP Vision. All trademarks belong to their respective owners.\n\n\
+This software is provided \"as is\", without warranty of any kind. You are responsible for ensuring you have permission to control devices on your local network.",
+            );
+        });
+}
+
 /// Power, Screen, Volume, Ambilight, TV menus, Quick Apps, Theme & BG, and connection tools.
 fn settings_tab(
     ui: &mut Ui,
@@ -1137,6 +1194,10 @@ fn settings_tab(
         }
         SettingsView::Appearance => {
             appearance_editor(ui, pal, s, tc);
+            return;
+        }
+        SettingsView::Legal => {
+            legal_view(ui, pal, s);
             return;
         }
         SettingsView::Main => {}
@@ -1259,17 +1320,10 @@ fn settings_tab(
             crate::set_haptics_enabled(tc.theme.haptics);
             let _ = tc.theme.save();
         }
-        let ver = format!("RemoteX v{}", env!("CARGO_PKG_VERSION"));
-        pill_ex(&mut c[1], pal, &ver, pal.btn, h, 13.5, false);
+        if pill_ex(&mut c[1], pal, "Privacy & ToS", pal.btn, h, 14.5, true).clicked() {
+            s.settings_view = SettingsView::Legal;
+        }
     });
-
-    ui.label(
-        RichText::new(
-            "Local Wi-Fi only · Zero data collected · Unofficial Philips JointSpace v6 remote",
-        )
-        .size(11.0)
-        .color(Color32::from_gray(125)),
-    );
 }
 
 /// Draws the remote. Returns true when the user asked to go back to Setup.
