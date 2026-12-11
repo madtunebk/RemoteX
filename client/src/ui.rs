@@ -1158,9 +1158,10 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
     ui.add_space(8.0);
 
     let bullet = |ui: &mut Ui, accent: Color32, title: &str, desc: &str| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("●").size(9.0).color(accent));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
             ui.label(
                 RichText::new(title)
                     .size(13.5)
@@ -1168,15 +1169,20 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
                     .color(Color32::WHITE),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(15.0);
-            ui.label(
-                RichText::new(desc)
-                    .size(12.5)
-                    .color(Color32::from_gray(190)),
-            );
-        });
-        ui.add_space(4.0);
+        Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 0,
+                top: 0,
+                bottom: 4,
+            })
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(desc)
+                        .size(12.5)
+                        .color(Color32::from_gray(190)),
+                );
+            });
     };
 
     egui::ScrollArea::vertical()
