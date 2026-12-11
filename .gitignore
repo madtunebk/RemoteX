@@ -1,0 +1,15 @@
+/target
+/.env
+*.log
+.DS_Store
+*.dump
+*.keystore
+*.jks
+*.apk
+*.aab
+client/build/
+client/dist/
+config.json
+favorites.json
+theme.json
+background.jpg

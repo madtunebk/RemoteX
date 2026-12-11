@@ -1,0 +1,2065 @@
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use egui::{vec2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, TextStyle, Ui};
+
+use crate::discover::{self, Found};
+use crate::theme::{self, Theme, ACCENT_SWATCHES, PRESETS};
+use crate::tv::{
+    connect_plain, pair_grant, pair_request, resolve_quick_apps, validate_host, App, Cmd, Config,
+    Favorites, PairSession, Tv,
+};
+
+const QUICK_APPS: usize = 3;
+const RED_BASE: [u8; 3] = [0xE5, 0x2E, 0x2E];
+const GREEN_BASE: [u8; 3] = [0x61, 0xD8, 0x36];
+const YELLOW_BASE: [u8; 3] = [0xFA, 0xCC, 0x15];
+
+// Fallback safe-area margins; on Android we query real WindowInsets via JNI.
+#[cfg(target_os = "android")]
+const TOP_SAFE: i8 = 30;
+#[cfg(not(target_os = "android"))]
+const TOP_SAFE: i8 = 14;
+
+#[cfg(target_os = "android")]
+const BOTTOM_SAFE: i8 = 46;
+#[cfg(not(target_os = "android"))]
+const BOTTOM_SAFE: i8 = 14;
+
+#[cfg(target_os = "android")]
+fn safe_insets() -> (i8, i8) {
+    crate::android_safe_insets()
+        .map(|(t, b)| (t.saturating_add(4), b.saturating_add(4)))
+        .unwrap_or((TOP_SAFE, BOTTOM_SAFE))
+}
+
+#[cfg(not(target_os = "android"))]
+fn safe_insets() -> (i8, i8) {
+    (TOP_SAFE, BOTTOM_SAFE)
+}
+
+#[derive(Clone, Copy)]
+struct Pal {
+    panel_fill: Color32,
+    btn: Color32,
+    accent: Color32,
+    red: Color32,
+    green: Color32,
+    yellow: Color32,
+    disabled_fill: Color32,
+}
+
+impl Pal {
+    fn from_theme(t: &Theme, has_bg: bool) -> Self {
+        let with_a =
+            |rgb: [u8; 3], a: u8| Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], a);
+        let bg = t.bg_color();
+        if !has_bg {
+            return Self {
+                panel_fill: bg,
+                btn: t.btn_color(),
+                accent: t.accent_color(),
+                red: Color32::from_rgb(RED_BASE[0], RED_BASE[1], RED_BASE[2]),
+                green: Color32::from_rgb(GREEN_BASE[0], GREEN_BASE[1], GREEN_BASE[2]),
+                yellow: Color32::from_rgb(YELLOW_BASE[0], YELLOW_BASE[1], YELLOW_BASE[2]),
+                disabled_fill: bg,
+            };
+        }
+        let a_btn = (t.btn_opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
+        let a_hi = ((t.btn_opacity.clamp(0.35, 1.0) + 0.14).min(1.0) * 255.0).round() as u8;
+        Self {
+            panel_fill: Color32::TRANSPARENT,
+            btn: with_a(t.btn, a_btn),
+            accent: with_a(t.accent, a_hi),
+            red: with_a(RED_BASE, a_hi),
+            green: with_a(GREEN_BASE, a_hi),
+            yellow: with_a(YELLOW_BASE, a_hi),
+            disabled_fill: with_a(t.bg, (a_btn / 2).max(55)),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lighten(c: Color32, d: u8) -> Color32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(
+        r.saturating_add(d),
+        g.saturating_add(d),
+        b.saturating_add(d),
+        a,
+    )
+}
+
+fn text_on(fill: Color32) -> Color32 {
+    let [r, g, b, _] = fill.to_srgba_unmultiplied();
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if lum > 165.0 {
+        Color32::from_rgb(0x14, 0x17, 0x1F)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn back_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// Lays out single-line text scaled to fit `max_w` in at most two shaping passes.
+fn layout_fit(
+    p: &egui::Painter,
+    text: &str,
+    max_font: f32,
+    min_font: f32,
+    max_w: f32,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(max_font), color);
+    let w = galley.size().x;
+    if w <= max_w || max_w <= 1.0 || max_font <= min_font {
+        return galley;
+    }
+    let scaled = (max_font * (max_w / w)).clamp(min_font, max_font);
+    p.layout_no_wrap(text.to_owned(), FontId::proportional(scaled), color)
+}
+
+/// Rounded button with press feedback. Painted by hand so the fill can react to touch.
+fn pill_ex(
+    ui: &mut Ui,
+    pal: Pal,
+    label: &str,
+    fill: Color32,
+    h: f32,
+    font: f32,
+    enabled: bool,
+) -> egui::Response {
+    let size = vec2(ui.available_width(), h);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let mut f = fill;
+    let mut text = text_on(fill);
+    if !enabled {
+        f = pal.disabled_fill;
+        text = Color32::from_gray(110);
+    } else if resp.is_pointer_button_down_on() {
+        f = lighten(fill, 45);
+    } else if resp.hovered() {
+        f = lighten(fill, 12);
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(12), f);
+    match label {
+        "⏶" | "⏷" | "⏴" | "⏵" => {
+            let c = rect.center();
+            let r = rect.height().min(rect.width()) * 0.2;
+            let pts = match label {
+                "⏶" => [
+                    c + vec2(0.0, -r),
+                    c + vec2(r * 1.15, r * 0.8),
+                    c + vec2(-r * 1.15, r * 0.8),
+                ],
+                "⏷" => [
+                    c + vec2(0.0, r),
+                    c + vec2(r * 1.15, -r * 0.8),
+                    c + vec2(-r * 1.15, -r * 0.8),
+                ],
+                "⏴" => [
+                    c + vec2(-r, 0.0),
+                    c + vec2(r * 0.8, r * 1.15),
+                    c + vec2(r * 0.8, -r * 1.15),
+                ],
+                _ => [
+                    c + vec2(r, 0.0),
+                    c + vec2(-r * 0.8, r * 1.15),
+                    c + vec2(-r * 0.8, -r * 1.15),
+                ],
+            };
+            p.add(egui::Shape::convex_polygon(
+                pts.to_vec(),
+                text,
+                egui::Stroke::NONE,
+            ));
+        }
+        "" => {}
+        _ => {
+            let max_w = (rect.width() - 12.0).max(8.0);
+            let galley = layout_fit(&p, label, font, 10.0, max_w, text);
+            let pos = rect.center() - galley.size() / 2.0;
+            p.galley(egui::pos2(snap(pos.x), snap(pos.y)), galley, text);
+        }
+    }
+    resp
+}
+
+/// App launcher tile: icon (if the TV served one) above the name, clipped cleanly to the tile.
+fn app_tile(ui: &mut Ui, pal: Pal, app: &App, h: f32) -> egui::Response {
+    app_tile_ex(ui, pal, app, h, None)
+}
+
+/// App tile with optional corner badge (e.g. "#1" in the Quick Apps picker).
+fn app_tile_ex(ui: &mut Ui, pal: Pal, app: &App, h: f32, badge: Option<&str>) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let base = if badge.is_some() {
+        lighten(pal.btn, 14)
+    } else {
+        pal.btn
+    };
+    let fill = if resp.is_pointer_button_down_on() {
+        lighten(base, 45)
+    } else if resp.hovered() {
+        lighten(base, 12)
+    } else {
+        base
+    };
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(12), fill);
+    if badge.is_some() {
+        p.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(12),
+            egui::Stroke::new(2.0_f32, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let side = (h * 0.44).clamp(28.0, 40.0);
+    let top = rect.center().y - (side + 5.0 + 16.0) / 2.0;
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, top + side / 2.0),
+        vec2(side, side),
+    );
+    match &app.icon {
+        Some(tex) => {
+            p.image(
+                tex.id(),
+                icon,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            // TV has no icon for this app: coloured badge with its initial, stable per name
+            let hue = app
+                .label
+                .bytes()
+                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+                % 360;
+            let col: Color32 = egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.55, 0.78, 1.0).into();
+            p.rect_filled(icon, CornerRadius::same(9), col);
+            let initial: String = app
+                .label
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            let g = p.layout_no_wrap(initial, FontId::proportional(side * 0.58), Color32::WHITE);
+            p.galley(
+                egui::pos2(
+                    snap(icon.center().x - g.size().x / 2.0),
+                    snap(icon.center().y - g.size().y / 2.0),
+                ),
+                g,
+                Color32::WHITE,
+            );
+        }
+    }
+    // Single-line auto-fitted label, clipped inside the tile rect so long names never overflow
+    let max_w = (rect.width() - 10.0).max(8.0);
+    let galley = layout_fit(&p, &app.label, 13.0, 9.5, max_w, Color32::WHITE);
+    let tx = (rect.center().x - galley.size().x / 2.0).max(rect.left() + 5.0);
+    p.galley(
+        egui::pos2(snap(tx), snap(icon.bottom() + 5.0)),
+        galley,
+        Color32::WHITE,
+    );
+
+    if let Some(tag) = badge {
+        let bg = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 26.0, rect.top() + 4.0),
+            vec2(22.0, 16.0),
+        );
+        p.rect_filled(bg, CornerRadius::same(5), pal.accent);
+        let g = p.layout_no_wrap(
+            tag.to_owned(),
+            FontId::proportional(11.0),
+            text_on(pal.accent),
+        );
+        p.galley(
+            egui::pos2(
+                snap(bg.center().x - g.size().x / 2.0),
+                snap(bg.center().y - g.size().y / 2.0),
+            ),
+            g,
+            text_on(pal.accent),
+        );
+    }
+    resp
+}
+
+#[derive(Default)]
+struct Hold {
+    /// Currently held repeatable button id (prevents sliding onto another button from firing it)
+    active: Option<egui::Id>,
+    /// Set for one frame when a held button is released (prevents double-fire on `resp.clicked()`)
+    just_released: Option<egui::Id>,
+    start: f64,
+    last: f64,
+}
+
+/// Sends keys; owns the hold-to-repeat state.
+struct Keys<'a> {
+    tv: &'a Tv,
+    hold: &'a mut Hold,
+    pal: Pal,
+}
+
+impl Keys<'_> {
+    fn send(&self, key: &str) {
+        self.tv.send(Cmd::Key(key.to_owned()));
+    }
+
+    /// `repeat`: fires on press and keeps firing while held (volume, channels, arrows).
+    /// Also handles single-frame fast taps without dropping or double-firing.
+    fn key(&mut self, ui: &mut Ui, label: &str, key: &str, fill: Color32, h: f32, repeat: bool) {
+        let font = if label.len() == 1 && label.as_bytes()[0].is_ascii_digit() {
+            (h * 0.48).clamp(18.0, 26.0)
+        } else {
+            16.0
+        };
+        let resp = pill_ex(ui, self.pal, label, fill, h, font, true);
+        if !repeat {
+            if resp.clicked() {
+                self.send(key);
+            }
+            return;
+        }
+        let now = ui.input(|i| i.time);
+        if resp.is_pointer_button_down_on() {
+            if self.hold.active.is_none() {
+                self.hold.active = Some(resp.id);
+                self.hold.start = now;
+                self.hold.last = now;
+                self.send(key);
+            } else if self.hold.active == Some(resp.id)
+                && now - self.hold.start > 0.45
+                && now - self.hold.last > 0.15
+                && self.tv.pending() == 0
+            {
+                self.hold.last = now;
+                self.send(key);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        } else if resp.clicked() && self.hold.just_released != Some(resp.id) {
+            // Fast single-frame tap where press + release arrived together
+            self.send(key);
+        }
+    }
+}
+
+fn status_line(ui: &mut Ui, pal: Pal, tv: &Tv) {
+    let (connected, status, status_ok) = {
+        let s = lock(&tv.shared);
+        (s.connected, s.status.clone(), s.status_ok)
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+        let (col, text) = match connected {
+            Some(true) => (pal.green, "Connected"),
+            Some(false) => (pal.red, "Disconnected"),
+            None => (Color32::from_gray(130), "Connecting…"),
+        };
+        ui.painter().circle_filled(rect.center(), 6.0, col);
+        ui.label(RichText::new(text).strong().color(Color32::WHITE));
+        if !status.is_empty() {
+            let msg_col = if status_ok {
+                Color32::from_gray(180)
+            } else {
+                Color32::from_rgb(0xF8, 0x71, 0x71)
+            };
+            ui.add(egui::Label::new(RichText::new(status).size(13.5).color(msg_col)).truncate());
+        }
+    });
+}
+
+// ───────────────────────────── Remote ─────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteTab {
+    Main,
+    Apps,
+    Media,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsView {
+    Main,
+    QuickApps,
+    Appearance,
+}
+
+/// Height for one weight unit so `weights` rows (plus gaps) exactly fill the free height.
+fn unit_h(ui: &Ui, weights: &[f32], max: f32) -> f32 {
+    let gap = ui.spacing().item_spacing.y;
+    let total: f32 = weights.iter().sum();
+    ((ui.available_height() - gap * (weights.len() as f32 - 1.0)) / total).clamp(28.0, max)
+}
+
+struct ThemeCtrl<'a> {
+    theme: &'a mut Theme,
+    has_bg: bool,
+    bg_dirty: &'a mut bool,
+    watch_bg_until: &'a mut Option<Instant>,
+}
+
+struct RemoteState {
+    tv: Tv,
+    cfg: Config,
+    hold: Hold,
+    tab: RemoteTab,
+    prev_tab: RemoteTab,
+    apps_page: usize,
+    /// User-chosen Top 3 Quick Apps (`None` = not customized yet, use sensible defaults)
+    favorites: Option<Favorites>,
+    settings_view: SettingsView,
+    favs_page: usize,
+    /// Cached app snapshots synced only when `Shared::apps_ver` changes (no per-frame cloning)
+    apps_ver: u64,
+    apps_cache: Vec<App>,
+    favs_cache: Vec<App>,
+    /// Volume while the slider is being dragged, and the last value sent to the TV
+    vol_drag: Option<u32>,
+    vol_sent: Option<u32>,
+}
+
+impl RemoteState {
+    fn rebuild_favs_cache(&mut self) {
+        self.favs_cache = resolve_quick_apps(&self.apps_cache, self.favorites.as_ref(), QUICK_APPS);
+    }
+
+    fn sync_apps_cache(&mut self) {
+        let s = lock(&self.tv.shared);
+        if s.apps_ver == self.apps_ver {
+            return;
+        }
+        self.apps_ver = s.apps_ver;
+        self.apps_cache = s.apps.clone();
+        drop(s);
+        self.rebuild_favs_cache();
+    }
+
+    fn save_favorites(&mut self, favs: Option<Favorites>) {
+        self.favorites = favs;
+        if let Some(f) = &self.favorites {
+            if let Err(e) = f.save() {
+                let mut s = lock(&self.tv.shared);
+                s.status = format!("Couldn't save quick apps: {e}");
+                s.status_ok = false;
+            }
+        }
+        self.rebuild_favs_cache();
+    }
+}
+
+fn tab_bar(ctx: &egui::Context, pal: Pal, tab: &mut RemoteTab) {
+    egui::TopBottomPanel::bottom("tabs")
+        .frame(Frame::new().fill(pal.panel_fill).inner_margin(Margin {
+            left: 14,
+            right: 14,
+            top: 8,
+            bottom: safe_insets().1,
+        }))
+        .show_separator_line(false)
+        .show(ctx, |ui| {
+            ui.columns(4, |c| {
+                for (i, (t, label)) in [
+                    (RemoteTab::Main, "Remote"),
+                    (RemoteTab::Apps, "Apps"),
+                    (RemoteTab::Media, "Media"),
+                    (RemoteTab::Settings, "Settings"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let fill = if *tab == t { pal.accent } else { pal.btn };
+                    if pill_ex(&mut c[i], pal, label, fill, 46.0, 15.0, true).clicked() {
+                        *tab = t;
+                    }
+                }
+            });
+        });
+}
+
+/// All-in-one Main remote (no scrolling, no mode toggle): Power, Top 3 Apps, D-pad, Nav, and 0–9 numpad.
+fn main_tab(ui: &mut Ui, k: &mut Keys, apps: &[App]) {
+    let pal = k.pal;
+    ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+    let gap = ui.spacing().item_spacing.y;
+    let section_gap = 4.0;
+    // 10 rows: power(0.78) + apps(1.22) + dpad(3*0.95) + nav(0.78) + numpad(4*0.82) = 8.91
+    let u = ((ui.available_height() - gap * 9.0 - section_gap * 3.0) / 8.91).clamp(40.0, 74.0);
+    let util_h = (u * 0.78).round();
+    let app_h = (u * 1.22).round();
+    let dpad_h = (u * 0.95).round();
+    let num_h = (u * 0.82).round();
+
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Power", "Standby", pal.red, util_h, false);
+        k.key(&mut c[1], "Source", "Source", pal.btn, util_h, false);
+        k.key(&mut c[2], "Mute", "Mute", pal.btn, util_h, false);
+    });
+    ui.add_space(section_gap);
+
+    if apps.is_empty() {
+        ui.allocate_space(vec2(ui.available_width(), app_h));
+    } else {
+        ui.columns(3, |c| {
+            for (i, a) in apps.iter().take(QUICK_APPS).enumerate() {
+                if app_tile(&mut c[i], pal, a, app_h).clicked() {
+                    k.tv.send(Cmd::Launch(a.intent.clone()));
+                }
+            }
+        });
+    }
+    ui.add_space(section_gap);
+
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Vol +", "VolumeUp", pal.btn, dpad_h, true);
+        k.key(&mut c[1], "⏶", "CursorUp", pal.btn, dpad_h, true);
+        k.key(&mut c[2], "Ch +", "ChannelStepUp", pal.btn, dpad_h, true);
+    });
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "⏴", "CursorLeft", pal.btn, dpad_h, true);
+        k.key(&mut c[1], "OK", "Confirm", pal.accent, dpad_h, false);
+        k.key(&mut c[2], "⏵", "CursorRight", pal.btn, dpad_h, true);
+    });
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Vol −", "VolumeDown", pal.btn, dpad_h, true);
+        k.key(&mut c[1], "⏷", "CursorDown", pal.btn, dpad_h, true);
+        k.key(&mut c[2], "Ch −", "ChannelStepDown", pal.btn, dpad_h, true);
+    });
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Back", "Back", pal.btn, util_h, false);
+        k.key(&mut c[1], "Home", "Home", pal.btn, util_h, false);
+        k.key(&mut c[2], "Options", "Options", pal.btn, util_h, false);
+    });
+    ui.add_space(section_gap);
+
+    for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
+        ui.columns(3, |c| {
+            for (i, d) in row.iter().enumerate() {
+                k.key(&mut c[i], d, &format!("Digit{d}"), pal.btn, num_h, false);
+            }
+        });
+    }
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "TV", "WatchTV", pal.btn, num_h, false);
+        k.key(&mut c[1], "0", "Digit0", pal.btn, num_h, false);
+        k.key(&mut c[2], "Guide", "Find", pal.btn, num_h, false);
+    });
+}
+
+/// All apps the TV reports, paged instead of scrolled.
+fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
+    let supported = lock(&tv.shared).apps_supported;
+    if !supported {
+        ui.label(RichText::new("App list is not supported on this TV.").weak());
+        return;
+    }
+    if apps.is_empty() {
+        ui.label(RichText::new("No apps loaded yet.").weak());
+        return;
+    }
+    let gap = ui.spacing().item_spacing.y;
+    let pager_h = 48.0;
+    let cols = 3;
+    let avail = ui.available_height();
+
+    // Only reserve pager space if the apps actually spill onto multiple pages
+    let rows_full = (((avail + gap) / (100.0 + gap)).floor() as usize).max(1);
+    let need_pager = apps.len() > cols * rows_full;
+    let (rows, grid_h) = if need_pager {
+        let gh = avail - pager_h - gap;
+        let r = (((gh + gap) / (100.0 + gap)).floor() as usize).max(1);
+        (r, gh)
+    } else {
+        (rows_full, avail)
+    };
+    let per_page = cols * rows;
+    let pages = apps.len().div_ceil(per_page);
+    *page = (*page).min(pages - 1);
+    let tile_h = ((grid_h - gap * (rows as f32 - 1.0)) / rows as f32).max(60.0);
+
+    let chunk: Vec<_> = apps.iter().skip(*page * per_page).take(per_page).collect();
+    for r in 0..rows {
+        ui.columns(cols, |c| {
+            for (i, col) in c.iter_mut().enumerate() {
+                match chunk.get(r * cols + i) {
+                    Some(a) => {
+                        if app_tile(col, pal, a, tile_h).clicked() {
+                            tv.send(Cmd::Launch(a.intent.clone()));
+                        }
+                    }
+                    None => {
+                        col.allocate_space(vec2(col.available_width(), tile_h));
+                    }
+                }
+            }
+        });
+    }
+    if need_pager {
+        ui.columns(3, |c| {
+            if pill_ex(&mut c[0], pal, "Prev", pal.btn, pager_h, 16.0, *page > 0).clicked() {
+                *page -= 1;
+            }
+            pill_ex(
+                &mut c[1],
+                pal,
+                &format!("{} / {}", *page + 1, pages),
+                pal.disabled_fill,
+                pager_h,
+                16.0,
+                false,
+            );
+            if pill_ex(
+                &mut c[2],
+                pal,
+                "Next",
+                pal.btn,
+                pager_h,
+                16.0,
+                *page + 1 < pages,
+            )
+            .clicked()
+            {
+                *page += 1;
+            }
+        });
+    }
+}
+
+/// Playback and TV-function keys; sized cleanly without stretching into giant slabs.
+fn media_tab(ui: &mut Ui, k: &mut Keys) {
+    let pal = k.pal;
+    let h = unit_h(ui, &[1.0, 1.0, 1.0, 0.7], 86.0);
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Rew", "Rewind", pal.btn, h, false);
+        k.key(&mut c[1], "Play", "Play", pal.green, h, false);
+        k.key(&mut c[2], "FF", "FastForward", pal.btn, h, false);
+    });
+    ui.columns(3, |c| {
+        k.key(&mut c[0], "Pause", "Pause", pal.btn, h, false);
+        k.key(&mut c[1], "Rec", "Record", pal.red, h, false);
+        k.key(&mut c[2], "Stop", "Stop", pal.btn, h, false);
+    });
+    ui.columns(4, |c| {
+        k.key(&mut c[0], "Info", "Info", pal.btn, h, false);
+        k.key(&mut c[1], "Guide", "Find", pal.btn, h, false);
+        k.key(&mut c[2], "Text", "Teletext", pal.btn, h, false);
+        k.key(&mut c[3], "Sub", "Subtitle", pal.btn, h, false);
+    });
+    ui.columns(4, |c| {
+        k.key(&mut c[0], "Red", "RedColour", pal.red, h * 0.6, false);
+        k.key(&mut c[1], "Green", "GreenColour", pal.green, h * 0.6, false);
+        k.key(
+            &mut c[2],
+            "Yellow",
+            "YellowColour",
+            pal.yellow,
+            h * 0.6,
+            false,
+        );
+        k.key(&mut c[3], "Blue", "BlueColour", pal.accent, h * 0.6, false);
+    });
+}
+
+/// Touch-friendly horizontal slider used for Volume and Appearance settings.
+fn touch_slider(
+    ui: &mut Ui,
+    pal: Pal,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    active_col: Color32,
+) -> bool {
+    let (min, max) = (*range.start(), *range.end());
+    let span = (max - min).max(f32::EPSILON);
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click_and_drag());
+    let pad = 18.0;
+    let (x0, x1) = (rect.left() + pad, rect.right() - pad);
+    let mut changed = false;
+    if resp.dragged() || resp.is_pointer_button_down_on() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let f = ((pos.x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+            let next = min + f * span;
+            if (next - *value).abs() > 0.002 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+    let f = ((*value - min) / span).clamp(0.0, 1.0);
+    let cy = rect.center().y;
+    let p = ui.painter();
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, cy - 5.0), egui::pos2(x1, cy + 5.0)),
+        CornerRadius::same(5),
+        pal.btn,
+    );
+    let xt = x0 + (x1 - x0) * f;
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, cy - 5.0), egui::pos2(xt, cy + 5.0)),
+        CornerRadius::same(5),
+        active_col,
+    );
+    p.circle_filled(
+        egui::pos2(xt, cy),
+        if resp.is_pointer_button_down_on() {
+            16.0
+        } else {
+            13.0
+        },
+        Color32::WHITE,
+    );
+    changed
+}
+
+/// Drag/tap volume bar + direct Mute toggle.
+fn volume_slider(ui: &mut Ui, pal: Pal, tv: &Tv, drag: &mut Option<u32>, sent: &mut Option<u32>) {
+    let vol = lock(&tv.shared).volume;
+    let Some(vol) = vol else {
+        ui.label(RichText::new("Volume unavailable").weak());
+        return;
+    };
+    let span = vol.max.saturating_sub(vol.min).max(1);
+    let shown = drag.unwrap_or(vol.current).clamp(vol.min, vol.max);
+    let muted = vol.muted && drag.is_none();
+
+    ui.horizontal(|ui| {
+        let label = if muted {
+            format!("Volume  {shown} (muted)")
+        } else {
+            format!("Volume  {shown}")
+        };
+        ui.label(RichText::new(label).strong().color(Color32::WHITE));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_max_width(78.0);
+            let (lbl, fill) = if muted {
+                ("Unmute", pal.red)
+            } else {
+                ("Mute", pal.btn)
+            };
+            if pill_ex(ui, pal, lbl, fill, 28.0, 13.5, true).clicked() {
+                tv.send(Cmd::SetMuted(!vol.muted));
+            }
+        });
+    });
+
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click_and_drag());
+    let pad = 20.0;
+    let (x0, x1) = (rect.left() + pad, rect.right() - pad);
+    let pos_to_val = |px: f32| -> u32 {
+        let f = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+        vol.min + (f * span as f32).round() as u32
+    };
+
+    if resp.dragged() || resp.is_pointer_button_down_on() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let v = pos_to_val(pos.x);
+            *drag = Some(v);
+            if *sent != Some(v) && tv.pending() == 0 {
+                *sent = Some(v);
+                tv.send(Cmd::SetVolume(v));
+            }
+        }
+    } else if let Some(v) = drag.take() {
+        if *sent != Some(v) {
+            tv.send(Cmd::SetVolume(v));
+        }
+        *sent = None;
+    } else if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let v = pos_to_val(pos.x);
+            tv.send(Cmd::SetVolume(v));
+        }
+    }
+
+    let f = shown.saturating_sub(vol.min) as f32 / span as f32;
+    let cy = rect.center().y;
+    let p = ui.painter();
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, cy - 6.0), egui::pos2(x1, cy + 6.0)),
+        CornerRadius::same(6),
+        pal.btn,
+    );
+    let xt = x0 + (x1 - x0) * f;
+    let bar_col = if muted {
+        Color32::from_gray(110)
+    } else {
+        pal.accent
+    };
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, cy - 6.0), egui::pos2(xt, cy + 6.0)),
+        CornerRadius::same(6),
+        bar_col,
+    );
+    p.circle_filled(
+        egui::pos2(xt, cy),
+        if resp.is_pointer_button_down_on() {
+            18.0
+        } else {
+            14.0
+        },
+        Color32::WHITE,
+    );
+}
+
+fn app_key(app: &App) -> String {
+    if !app.id.is_empty() {
+        app.id.clone()
+    } else {
+        app.label.clone()
+    }
+}
+
+/// Interactive picker for choosing the Top 3 Quick Apps shown on the Main tab.
+fn quick_apps_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Quick apps (top 3)")
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_max_width(72.0);
+            if pill_ex(ui, pal, "Done", pal.accent, 32.0, 14.0, true).clicked() {
+                s.settings_view = SettingsView::Main;
+            }
+        });
+    });
+
+    let mut pinned_keys: Vec<String> = match &s.favorites {
+        Some(f) => f.apps.clone(),
+        None => s.favs_cache.iter().map(app_key).collect(),
+    };
+    let mut changed = false;
+
+    let slot_h = 74.0;
+    ui.columns(QUICK_APPS, |c| {
+        for (slot, col) in c.iter_mut().enumerate() {
+            let app = pinned_keys.get(slot).and_then(|key| {
+                s.apps_cache.iter().find(|a| {
+                    (!a.id.is_empty() && a.id == *key) || a.label.eq_ignore_ascii_case(key)
+                })
+            });
+            match app {
+                Some(a) => {
+                    let tag = format!("#{}", slot + 1);
+                    if app_tile_ex(col, pal, a, slot_h, Some(&tag)).clicked() {
+                        pinned_keys.remove(slot);
+                        changed = true;
+                    }
+                }
+                None => {
+                    pill_ex(
+                        col,
+                        pal,
+                        &format!("Slot {}", slot + 1),
+                        pal.disabled_fill,
+                        slot_h,
+                        13.0,
+                        false,
+                    );
+                }
+            }
+        }
+    });
+
+    let hint = if pinned_keys.len() >= QUICK_APPS {
+        "Tap a pinned app to remove it."
+    } else {
+        "Tap any app below to pin it."
+    };
+    ui.label(
+        RichText::new(hint)
+            .size(13.0)
+            .color(Color32::from_gray(175)),
+    );
+
+    let gap = ui.spacing().item_spacing.y;
+    let pager_h = 42.0;
+    let cols = 3;
+    let avail = (ui.available_height() - pager_h - gap).max(74.0);
+    let rows = (((avail + gap) / (78.0 + gap)).floor() as usize).max(1);
+    let per_page = cols * rows;
+    let pages = s.apps_cache.len().max(1).div_ceil(per_page);
+    s.favs_page = s.favs_page.min(pages - 1);
+    let tile_h = ((avail - gap * (rows as f32 - 1.0)) / rows as f32).clamp(64.0, 86.0);
+
+    let apps_snapshot = s.apps_cache.clone();
+    let chunk: Vec<_> = apps_snapshot
+        .iter()
+        .skip(s.favs_page * per_page)
+        .take(per_page)
+        .collect();
+    for r in 0..rows {
+        ui.columns(cols, |c| {
+            for (i, col) in c.iter_mut().enumerate() {
+                match chunk.get(r * cols + i) {
+                    Some(a) => {
+                        let key = app_key(a);
+                        let pos = pinned_keys
+                            .iter()
+                            .position(|k| *k == key || a.label.eq_ignore_ascii_case(k));
+                        let tag = pos.map(|idx| format!("#{}", idx + 1));
+                        if app_tile_ex(col, pal, a, tile_h, tag.as_deref()).clicked() {
+                            if let Some(idx) = pos {
+                                pinned_keys.remove(idx);
+                                changed = true;
+                            } else if pinned_keys.len() < QUICK_APPS {
+                                pinned_keys.push(key);
+                                changed = true;
+                            }
+                        }
+                    }
+                    None => {
+                        col.allocate_space(vec2(col.available_width(), tile_h));
+                    }
+                }
+            }
+        });
+    }
+
+    ui.columns(3, |c| {
+        if pill_ex(
+            &mut c[0],
+            pal,
+            "Prev",
+            pal.btn,
+            pager_h,
+            14.5,
+            s.favs_page > 0,
+        )
+        .clicked()
+        {
+            s.favs_page -= 1;
+        }
+        pill_ex(
+            &mut c[1],
+            pal,
+            &format!("{} / {}", s.favs_page + 1, pages),
+            pal.disabled_fill,
+            pager_h,
+            14.5,
+            false,
+        );
+        if pill_ex(
+            &mut c[2],
+            pal,
+            "Next",
+            pal.btn,
+            pager_h,
+            14.5,
+            s.favs_page + 1 < pages,
+        )
+        .clicked()
+        {
+            s.favs_page += 1;
+        }
+    });
+
+    if changed {
+        s.save_favorites(Some(Favorites { apps: pinned_keys }));
+    }
+}
+
+/// Theme presets, Accent swatches, custom Background Photo picker, and glass opacity sliders.
+fn appearance_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState, tc: &mut ThemeCtrl<'_>) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Theme & Background")
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_max_width(72.0);
+            if pill_ex(ui, pal, "Done", pal.accent, 32.0, 14.0, true).clicked() {
+                s.settings_view = SettingsView::Main;
+            }
+        });
+    });
+
+    let mut theme_changed = false;
+
+    section_label(ui, "Color Theme");
+    for row in PRESETS.chunks(3) {
+        ui.columns(3, |c| {
+            for (i, preset) in row.iter().enumerate() {
+                let active = tc.theme.bg == preset.bg && tc.theme.btn == preset.btn;
+                let fill = Color32::from_rgb(preset.btn[0], preset.btn[1], preset.btn[2]);
+                let resp = pill_ex(&mut c[i], pal, preset.name, fill, 44.0, 14.0, true);
+                if active {
+                    c[i].painter().rect_stroke(
+                        resp.rect.shrink(1.0),
+                        CornerRadius::same(12),
+                        egui::Stroke::new(
+                            2.0_f32,
+                            Color32::from_rgb(preset.accent[0], preset.accent[1], preset.accent[2]),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    tc.theme.apply_preset(*preset);
+                    theme_changed = true;
+                }
+            }
+        });
+    }
+
+    section_label(ui, "Accent Color");
+    for row in ACCENT_SWATCHES.chunks(4) {
+        ui.columns(4, |c| {
+            for (i, &(name, rgb)) in row.iter().enumerate() {
+                let active = tc.theme.accent == rgb;
+                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                let resp = pill_ex(&mut c[i], pal, name, col, 38.0, 13.0, true);
+                if active {
+                    c[i].painter().rect_stroke(
+                        resp.rect.shrink(1.0),
+                        CornerRadius::same(12),
+                        egui::Stroke::new(2.5_f32, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    tc.theme.accent = rgb;
+                    theme_changed = true;
+                }
+            }
+        });
+    }
+
+    section_label(ui, "Background Photo");
+    ui.columns(2, |c| {
+        if pill_ex(&mut c[0], pal, "Pick photo", pal.accent, 46.0, 15.0, true).clicked() {
+            *tc.watch_bg_until = Some(Instant::now() + Duration::from_secs(120));
+            if let Err(e) = theme::open_photo_picker(c[0].ctx()) {
+                let mut sh = lock(&s.tv.shared);
+                sh.status = format!("Photo picker: {e}");
+                sh.status_ok = false;
+            }
+        }
+        if pill_ex(
+            &mut c[1],
+            pal,
+            "Clear photo",
+            pal.btn,
+            46.0,
+            15.0,
+            tc.has_bg,
+        )
+        .clicked()
+        {
+            if let Err(e) = theme::clear_background() {
+                let mut sh = lock(&s.tv.shared);
+                sh.status = format!("Clear photo: {e}");
+                sh.status_ok = false;
+            } else {
+                *tc.bg_dirty = true;
+            }
+        }
+    });
+
+    #[cfg(not(target_os = "android"))]
+    ui.label(
+        RichText::new("Tip: you can also drag & drop any PNG/JPG/WebP onto this window.")
+            .size(12.5)
+            .color(Color32::from_gray(165)),
+    );
+
+    if tc.has_bg {
+        let op_pct = (tc.theme.btn_opacity * 100.0).round() as u32;
+        section_label(ui, &format!("Button opacity  {op_pct}%"));
+        if touch_slider(ui, pal, &mut tc.theme.btn_opacity, 0.35..=1.0, pal.accent) {
+            theme_changed = true;
+        }
+        let dim_pct = (tc.theme.bg_dim * 100.0).round() as u32;
+        section_label(ui, &format!("Background dim  {dim_pct}%"));
+        if touch_slider(ui, pal, &mut tc.theme.bg_dim, 0.0..=0.85, pal.accent) {
+            theme_changed = true;
+        }
+    }
+
+    if theme_changed {
+        let _ = tc.theme.save();
+    }
+}
+
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(13.0)
+            .color(Color32::from_gray(175)),
+    );
+}
+
+/// Power, Screen, Volume, Ambilight, TV menus, Quick Apps, Theme & BG, and connection tools.
+fn settings_tab(
+    ui: &mut Ui,
+    pal: Pal,
+    s: &mut RemoteState,
+    tc: &mut ThemeCtrl<'_>,
+    go_setup: &mut bool,
+) {
+    match s.settings_view {
+        SettingsView::QuickApps => {
+            quick_apps_editor(ui, pal, s);
+            return;
+        }
+        SettingsView::Appearance => {
+            appearance_editor(ui, pal, s, tc);
+            return;
+        }
+        SettingsView::Main => {}
+    }
+
+    let (apps_supported, ambi_supported, ambi_style, screen_supported, screen_on) = {
+        let sh = lock(&s.tv.shared);
+        (
+            sh.apps_supported,
+            sh.ambilight_supported,
+            sh.ambi_style.clone(),
+            sh.screen_supported,
+            sh.screen_on,
+        )
+    };
+    let h = 46.0;
+    let tv = &s.tv;
+
+    section_label(ui, "Power & Screen");
+    ui.columns(3, |c| {
+        if pill_ex(&mut c[0], pal, "Wake TV", pal.btn, h, 14.5, true).clicked() {
+            tv.send(Cmd::Wake);
+        }
+        let is_off = screen_on == Some(false);
+        let (scr_lbl, scr_col) = if is_off {
+            ("Screen On", pal.yellow)
+        } else {
+            ("Screen Off", pal.btn)
+        };
+        if pill_ex(&mut c[1], pal, scr_lbl, scr_col, h, 14.5, screen_supported).clicked() {
+            tv.send(Cmd::SetScreen(is_off));
+        }
+        if pill_ex(&mut c[2], pal, "Watch TV", pal.btn, h, 14.5, true).clicked() {
+            tv.send(Cmd::Key("WatchTV".into()));
+        }
+    });
+
+    volume_slider(ui, pal, tv, &mut s.vol_drag, &mut s.vol_sent);
+
+    if ambi_supported {
+        section_label(ui, "Ambilight");
+        ui.columns(4, |c| {
+            for (i, (label, style)) in [
+                ("Off", "OFF"),
+                ("Video", "FOLLOW_VIDEO"),
+                ("Audio", "FOLLOW_AUDIO"),
+                ("Lounge", "Lounge light"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = ambi_style.as_deref() == Some(style);
+                let fill = if active { pal.accent } else { pal.btn };
+                if pill_ex(&mut c[i], pal, label, fill, h, 14.5, true).clicked() {
+                    tv.send(Cmd::AmbiStyle(style));
+                }
+            }
+        });
+    }
+
+    section_label(ui, "TV Menus");
+    ui.columns(2, |c| {
+        if pill_ex(&mut c[0], pal, "TV Settings", pal.btn, h, 15.0, true).clicked() {
+            tv.send(Cmd::Key("Adjust".into()));
+        }
+        if pill_ex(&mut c[1], pal, "Picture Format", pal.btn, h, 15.0, true).clicked() {
+            tv.send(Cmd::Key("Viewmode".into()));
+        }
+    });
+
+    section_label(ui, "Customize & Connection");
+    ui.columns(2, |c| {
+        let fav_lbl = format!("Quick apps ({}/{})", s.favs_cache.len(), QUICK_APPS);
+        if pill_ex(
+            &mut c[0],
+            pal,
+            &fav_lbl,
+            pal.btn,
+            h,
+            14.5,
+            apps_supported && !s.apps_cache.is_empty(),
+        )
+        .clicked()
+        {
+            s.settings_view = SettingsView::QuickApps;
+            s.favs_page = 0;
+        }
+        if pill_ex(&mut c[1], pal, "Theme & BG", pal.btn, h, 14.5, true).clicked() {
+            s.settings_view = SettingsView::Appearance;
+        }
+    });
+    ui.columns(2, |c| {
+        if pill_ex(
+            &mut c[0],
+            pal,
+            "Reload apps",
+            pal.btn,
+            h,
+            14.5,
+            apps_supported,
+        )
+        .clicked()
+        {
+            tv.send(Cmd::LoadApps {
+                refresh_icons: true,
+            });
+        }
+        if pill_ex(&mut c[1], pal, "Change TV", pal.btn, h, 14.5, true).clicked() {
+            *go_setup = true;
+        }
+    });
+
+    let proto = if s.cfg.secure { "HTTPS" } else { "HTTP" };
+    let mac_note = if s.cfg.mac.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  {}", s.cfg.mac)
+    };
+    ui.label(
+        RichText::new(format!(
+            "TV: {}:{} ({proto}){mac_note}",
+            s.cfg.host, s.cfg.port
+        ))
+        .size(12.5)
+        .color(Color32::from_gray(160)),
+    );
+}
+
+/// Draws the remote. Returns true when the user asked to go back to Setup.
+fn remote_ui(ctx: &egui::Context, pal: Pal, s: &mut RemoteState, tc: &mut ThemeCtrl<'_>) -> bool {
+    if !ctx.input(|i| i.pointer.any_down()) {
+        s.hold.just_released = s.hold.active.take();
+    } else {
+        s.hold.just_released = None;
+    }
+
+    if back_pressed(ctx) {
+        if s.tab == RemoteTab::Settings && s.settings_view != SettingsView::Main {
+            s.settings_view = SettingsView::Main;
+        } else if s.tab != RemoteTab::Main {
+            s.tab = RemoteTab::Main;
+        }
+    }
+
+    s.sync_apps_cache();
+    let mut go_setup = false;
+
+    tab_bar(ctx, pal, &mut s.tab);
+    if s.tab != RemoteTab::Settings {
+        s.settings_view = SettingsView::Main;
+    }
+    if s.tab == RemoteTab::Settings && s.prev_tab != RemoteTab::Settings {
+        s.tv.send(Cmd::LoadVolume);
+        s.tv.send(Cmd::LoadAmbiStyle);
+        s.tv.send(Cmd::LoadScreenState);
+    }
+    s.prev_tab = s.tab;
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(pal.panel_fill).inner_margin(Margin {
+            left: 14,
+            right: 14,
+            top: safe_insets().0,
+            bottom: 8,
+        }))
+        .show(ctx, |ui| {
+            status_line(ui, pal, &s.tv);
+            match s.tab {
+                RemoteTab::Main => {
+                    let mut k = Keys {
+                        tv: &s.tv,
+                        hold: &mut s.hold,
+                        pal,
+                    };
+                    main_tab(ui, &mut k, &s.favs_cache);
+                }
+                RemoteTab::Apps => apps_tab(ui, pal, &s.tv, &s.apps_cache, &mut s.apps_page),
+                RemoteTab::Media => {
+                    let mut k = Keys {
+                        tv: &s.tv,
+                        hold: &mut s.hold,
+                        pal,
+                    };
+                    media_tab(ui, &mut k);
+                }
+                RemoteTab::Settings => settings_tab(ui, pal, s, tc, &mut go_setup),
+            }
+        });
+    go_setup
+}
+
+// ───────────────────────────── Setup ─────────────────────────────
+
+#[derive(Default)]
+struct SetupShared {
+    /// Incremented on every new async operation or step transition so stale threads never clobber UI
+    epoch: u64,
+    msg: String,
+    session: Option<PairSession>,
+    /// Paired config if `save()` failed (so credentials are not lost!)
+    unsaved: Option<Config>,
+    done: Option<Config>,
+    busy: bool,
+    scanning: bool,
+    found: Vec<Found>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Step {
+    Pick,
+    Manual,
+    Pin,
+}
+
+/// Find the TV on the network, tap it, type the PIN if required.
+struct Setup {
+    step: Step,
+    host: String,
+    port: u16,
+    pin: String,
+    /// Previous config so user can Cancel out of "Change TV", and fallback MAC is preserved
+    prev_cfg: Option<Config>,
+    started: bool,
+    shared: Arc<Mutex<SetupShared>>,
+}
+
+/// Read-only value display; input comes from the on-screen keypad.
+fn value_box(ui: &mut Ui, text: &str, placeholder: &str) {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x16, 0x19, 0x20, 215))
+        .corner_radius(CornerRadius::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(56.0);
+            ui.centered_and_justified(|ui| {
+                if text.is_empty() {
+                    ui.label(RichText::new(placeholder).size(26.0).weak());
+                } else {
+                    ui.label(
+                        RichText::new(text)
+                            .size(30.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                }
+            });
+        });
+}
+
+/// 4x3 keypad filling `kh`-high rows; `left` is the bottom-left key ("Clear" or ".").
+fn keypad(ui: &mut Ui, pal: Pal, target: &mut String, left: &str, kh: f32) {
+    for row in [
+        ["1", "2", "3"],
+        ["4", "5", "6"],
+        ["7", "8", "9"],
+        [left, "0", "Del"],
+    ] {
+        ui.columns(3, |c| {
+            for (i, key) in row.iter().enumerate() {
+                if pill_ex(&mut c[i], pal, key, pal.btn, kh, 26.0, true).clicked() {
+                    match *key {
+                        "Del" => {
+                            target.pop();
+                        }
+                        "Clear" => target.clear(),
+                        _ => target.push_str(key),
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Setup {
+    fn new(prev: Option<Config>) -> Self {
+        let host = prev
+            .as_ref()
+            .map(|c| c.host.clone())
+            .unwrap_or_else(|| "192.168.1.".into());
+        Self {
+            step: Step::Pick,
+            host,
+            port: 1926,
+            pin: String::new(),
+            prev_cfg: prev,
+            started: false,
+            shared: Arc::new(Mutex::new(SetupShared::default())),
+        }
+    }
+
+    fn fallback_mac(&self) -> String {
+        self.prev_cfg
+            .as_ref()
+            .filter(|c| c.host == self.host.trim())
+            .map(|c| c.mac.clone())
+            .unwrap_or_default()
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        let mut s = lock(&self.shared);
+        s.epoch = s.epoch.wrapping_add(1);
+        s.epoch
+    }
+
+    fn scan(&self, ctx: &egui::Context) {
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let epoch = {
+            let mut s = lock(&shared);
+            if s.scanning {
+                return;
+            }
+            s.epoch = s.epoch.wrapping_add(1);
+            s.scanning = true;
+            s.msg.clear();
+            s.found.clear();
+            s.epoch
+        };
+        thread::spawn(move || {
+            let r = discover::scan(Duration::from_millis(2500));
+            let mut s = lock(&shared);
+            s.scanning = false;
+            if s.epoch == epoch {
+                match r {
+                    Ok(list) if list.is_empty() => {
+                        s.msg = "No TV found. Turn it on and connect this device to the same Wi-Fi."
+                            .into()
+                    }
+                    Ok(list) => s.found = list,
+                    Err(e) => s.msg = e,
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn connect_found(&mut self, f: &Found, ctx: &egui::Context) {
+        self.host = f.ip.clone();
+        self.port = f.port;
+        if f.secure {
+            self.request_pin(ctx);
+        } else {
+            self.connect_plain_tv(ctx);
+        }
+    }
+
+    fn connect_manual(&mut self, ctx: &egui::Context) {
+        let host = match validate_host(&self.host) {
+            Ok(h) => h,
+            Err(e) => {
+                let mut s = lock(&self.shared);
+                s.msg = e;
+                return;
+            }
+        };
+        self.host = host.clone();
+        self.step = Step::Pin;
+        self.pin.clear();
+        let mac = self.fallback_mac();
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let epoch = {
+            let mut s = lock(&shared);
+            s.epoch = s.epoch.wrapping_add(1);
+            s.busy = true;
+            s.session = None;
+            s.unsaved = None;
+            s.msg = "Detecting TV…".into();
+            s.epoch
+        };
+        thread::spawn(move || {
+            let probed = discover::probe_host(&host);
+            let result = match probed {
+                Some(f) if !f.secure => connect_plain(&f.ip, f.port, &mac).map(ManualResult::Plain),
+                Some(f) => pair_request(&f.ip, f.port).map(ManualResult::Session),
+                None => pair_request(&host, 1926).map(ManualResult::Session),
+            };
+            let mut s = lock(&shared);
+            if s.epoch != epoch {
+                return;
+            }
+            match result {
+                Ok(ManualResult::Plain(cfg)) => match cfg.save() {
+                    Ok(()) => s.done = Some(cfg),
+                    Err(e) => {
+                        s.msg = format!("Connected, but couldn't save: {e}");
+                        s.unsaved = Some(cfg);
+                    }
+                },
+                Ok(ManualResult::Session(sess)) => {
+                    s.session = Some(sess);
+                    s.msg = "Type the PIN shown on your TV.".into();
+                }
+                Err(e) => s.msg = e,
+            }
+            s.busy = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn connect_plain_tv(&mut self, ctx: &egui::Context) {
+        let host = self.host.trim().to_owned();
+        let port = self.port;
+        let mac = self.fallback_mac();
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let epoch = {
+            let mut s = lock(&shared);
+            s.epoch = s.epoch.wrapping_add(1);
+            s.busy = true;
+            s.unsaved = None;
+            s.msg = "Connecting…".into();
+            s.epoch
+        };
+        thread::spawn(move || {
+            let r = connect_plain(&host, port, &mac);
+            let mut s = lock(&shared);
+            if s.epoch != epoch {
+                return;
+            }
+            match r {
+                Ok(cfg) => match cfg.save() {
+                    Ok(()) => s.done = Some(cfg),
+                    Err(e) => {
+                        s.msg = format!("Connected, but couldn't save: {e}");
+                        s.unsaved = Some(cfg);
+                    }
+                },
+                Err(e) => s.msg = e,
+            }
+            s.busy = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_pin(&mut self, ctx: &egui::Context) {
+        self.step = Step::Pin;
+        self.pin.clear();
+        let host = self.host.trim().to_owned();
+        let port = self.port;
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let epoch = {
+            let mut s = lock(&shared);
+            s.epoch = s.epoch.wrapping_add(1);
+            s.busy = true;
+            s.session = None;
+            s.unsaved = None;
+            s.msg = "Contacting the TV…".into();
+            s.epoch
+        };
+        thread::spawn(move || {
+            let r = pair_request(&host, port);
+            let mut s = lock(&shared);
+            if s.epoch != epoch {
+                return;
+            }
+            match r {
+                Ok(sess) => {
+                    s.session = Some(sess);
+                    s.msg = "Type the PIN shown on your TV.".into();
+                }
+                Err(e) => s.msg = e,
+            }
+            s.busy = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn pair(&self, ctx: &egui::Context) {
+        let pin = self.pin.trim().to_owned();
+        let mac = self.fallback_mac();
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let (sess, epoch) = {
+            let mut s = lock(&shared);
+            let Some(sess) = s.session.clone() else {
+                return;
+            };
+            s.epoch = s.epoch.wrapping_add(1);
+            s.busy = true;
+            s.msg = "Pairing…".into();
+            (sess, s.epoch)
+        };
+        thread::spawn(move || {
+            let r = pair_grant(&sess, &pin, &mac);
+            let mut s = lock(&shared);
+            if s.epoch != epoch {
+                return;
+            }
+            match r {
+                Ok(cfg) => {
+                    s.session = None;
+                    match cfg.save() {
+                        Ok(()) => s.done = Some(cfg),
+                        Err(e) => {
+                            s.msg = format!("Paired, but couldn't save: {e}");
+                            s.unsaved = Some(cfg);
+                        }
+                    }
+                }
+                Err(e) => s.msg = format!("{e} Check PIN or tap New PIN."),
+            }
+            s.busy = false;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Returns `Some(cfg)` once pairing/connection has succeeded or the user cancelled back to their saved TV.
+    fn ui(&mut self, ctx: &egui::Context, pal: Pal) -> Option<Config> {
+        if !self.started {
+            self.started = true;
+            self.scan(ctx);
+        }
+
+        if back_pressed(ctx) {
+            let busy = lock(&self.shared).busy;
+            if !busy {
+                match self.step {
+                    Step::Pin | Step::Manual => {
+                        self.bump_epoch();
+                        lock(&self.shared).session = None;
+                        self.step = Step::Pick;
+                    }
+                    Step::Pick => {
+                        if let Some(prev) = self.prev_cfg.take() {
+                            return Some(prev);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (msg, busy, scanning, have_session, have_unsaved, done, found) = {
+            let mut s = lock(&self.shared);
+            (
+                s.msg.clone(),
+                s.busy,
+                s.scanning,
+                s.session.is_some(),
+                s.unsaved.is_some(),
+                s.done.take(),
+                s.found.clone(),
+            )
+        };
+        if done.is_some() {
+            return done;
+        }
+
+        let mut cancelled_cfg: Option<Config> = None;
+        let mut use_unsaved_cfg: Option<Config> = None;
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(pal.panel_fill).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: safe_insets().0,
+                bottom: safe_insets().1,
+            }))
+            .show(ctx, |ui| {
+                let gap = ui.spacing().item_spacing.y;
+                match self.step {
+                    Step::Pick => {
+                        ui.label(
+                            RichText::new("Find your TV")
+                                .heading()
+                                .color(Color32::WHITE),
+                        );
+                        let hint = if busy {
+                            msg.clone()
+                        } else if scanning {
+                            "Searching your network…".to_owned()
+                        } else if found.is_empty() {
+                            msg.clone()
+                        } else {
+                            "Tap your TV to connect.".to_owned()
+                        };
+                        ui.label(RichText::new(hint).color(Color32::from_gray(180)));
+                        let mut chosen: Option<Found> = None;
+                        for f in found.iter().take(5) {
+                            let title = if f.name.is_empty() {
+                                f.model.clone()
+                            } else {
+                                f.name.clone()
+                            };
+                            let label = if f.secure {
+                                title
+                            } else {
+                                format!("{title} (HTTP)")
+                            };
+                            if pill_ex(
+                                ui,
+                                pal,
+                                &label,
+                                pal.accent,
+                                64.0,
+                                18.0,
+                                !busy && f.compatible(),
+                            )
+                            .clicked()
+                            {
+                                chosen = Some(f.clone());
+                            }
+                        }
+                        if have_unsaved
+                            && pill_ex(
+                                ui,
+                                pal,
+                                "Use TV without saving",
+                                pal.yellow,
+                                50.0,
+                                16.0,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            use_unsaved_cfg = lock(&self.shared).unsaved.take();
+                        }
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            if self.prev_cfg.is_some()
+                                && pill_ex(ui, pal, "Cancel", pal.btn, 50.0, 16.0, !busy).clicked()
+                            {
+                                cancelled_cfg = self.prev_cfg.take();
+                            }
+                            if pill_ex(ui, pal, "Enter IP manually", pal.btn, 50.0, 16.0, !busy)
+                                .clicked()
+                            {
+                                self.bump_epoch();
+                                lock(&self.shared).msg.clear();
+                                self.step = Step::Manual;
+                            }
+                            if pill_ex(
+                                ui,
+                                pal,
+                                if scanning {
+                                    "Scanning…"
+                                } else {
+                                    "Scan again"
+                                },
+                                pal.btn,
+                                50.0,
+                                16.0,
+                                !scanning && !busy,
+                            )
+                            .clicked()
+                            {
+                                self.scan(ctx);
+                            }
+                        });
+                        if let Some(f) = chosen {
+                            self.connect_found(&f, ctx);
+                        }
+                    }
+                    Step::Manual => {
+                        ui.label(RichText::new("TV address").heading().color(Color32::WHITE));
+                        if !msg.is_empty() {
+                            ui.label(RichText::new(msg).color(Color32::from_rgb(0xF8, 0x71, 0x71)));
+                        }
+                        value_box(ui, &self.host, "192.168.1.x");
+                        let kh =
+                            ((ui.available_height() - 54.0 - gap * 5.0) / 4.0).clamp(36.0, 90.0);
+                        keypad(ui, pal, &mut self.host, ".", kh);
+                        ui.columns(2, |c| {
+                            if pill_ex(&mut c[0], pal, "Back", pal.btn, 54.0, 18.0, true).clicked()
+                            {
+                                self.bump_epoch();
+                                lock(&self.shared).msg.clear();
+                                self.step = Step::Pick;
+                            }
+                            if pill_ex(
+                                &mut c[1],
+                                pal,
+                                "Connect",
+                                pal.accent,
+                                54.0,
+                                18.0,
+                                !self.host.trim().is_empty(),
+                            )
+                            .clicked()
+                            {
+                                self.connect_manual(ctx);
+                            }
+                        });
+                    }
+                    Step::Pin => {
+                        ui.label(RichText::new("Enter PIN").heading().color(Color32::WHITE));
+                        ui.label(
+                            RichText::new(if busy && msg.is_empty() {
+                                "Working…".to_owned()
+                            } else {
+                                msg
+                            })
+                            .color(Color32::from_gray(180)),
+                        );
+                        if have_unsaved
+                            && pill_ex(
+                                ui,
+                                pal,
+                                "Use TV without saving",
+                                pal.yellow,
+                                48.0,
+                                16.0,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            use_unsaved_cfg = lock(&self.shared).unsaved.take();
+                        }
+                        value_box(ui, &self.pin, "PIN");
+                        let kh =
+                            ((ui.available_height() - 54.0 - gap * 5.0) / 4.0).clamp(36.0, 90.0);
+                        keypad(ui, pal, &mut self.pin, "Clear", kh);
+                        ui.columns(if have_session { 3 } else { 2 }, |c| {
+                            if pill_ex(&mut c[0], pal, "Back", pal.btn, 54.0, 18.0, !busy).clicked()
+                            {
+                                self.bump_epoch();
+                                let mut s = lock(&self.shared);
+                                s.session = None;
+                                s.msg.clear();
+                                self.step = Step::Pick;
+                            }
+                            if have_session {
+                                if pill_ex(&mut c[1], pal, "New PIN", pal.btn, 54.0, 16.0, !busy)
+                                    .clicked()
+                                {
+                                    self.request_pin(ctx);
+                                }
+                                if pill_ex(
+                                    &mut c[2],
+                                    pal,
+                                    "Pair",
+                                    pal.accent,
+                                    54.0,
+                                    18.0,
+                                    !busy && !self.pin.trim().is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    self.pair(ctx);
+                                }
+                            } else if pill_ex(
+                                &mut c[1], pal, "New PIN", pal.accent, 54.0, 18.0, !busy,
+                            )
+                            .clicked()
+                            {
+                                self.request_pin(ctx);
+                            }
+                        });
+                    }
+                }
+            });
+
+        use_unsaved_cfg.or(cancelled_cfg)
+    }
+}
+
+enum ManualResult {
+    Plain(Config),
+    Session(PairSession),
+}
+
+// ───────────────────────────── App ─────────────────────────────
+
+enum Screen {
+    Setup(Setup),
+    Remote(Box<RemoteState>),
+}
+
+pub struct RemoteApp {
+    screen: Screen,
+    theme: Theme,
+    bg_tex: Option<(egui::TextureHandle, [f32; 2])>,
+    bg_mtime: Option<SystemTime>,
+    watch_bg_until: Option<Instant>,
+    last_bg_check: Instant,
+    last_frame: Instant,
+}
+
+fn remote_screen(cfg: Config, ctx: &egui::Context) -> Screen {
+    let tv = Tv::spawn(cfg.clone(), ctx.clone());
+    tv.send(Cmd::LoadApps {
+        refresh_icons: false,
+    });
+    tv.send(Cmd::LoadVolume);
+    Screen::Remote(Box::new(RemoteState {
+        tv,
+        cfg,
+        hold: Hold::default(),
+        tab: RemoteTab::Main,
+        prev_tab: RemoteTab::Main,
+        apps_page: 0,
+        favorites: Favorites::load(),
+        settings_view: SettingsView::Main,
+        favs_page: 0,
+        apps_ver: 0,
+        apps_cache: Vec::new(),
+        favs_cache: Vec::new(),
+        vol_drag: None,
+        vol_sent: None,
+    }))
+}
+
+fn apply_style(ctx: &egui::Context, bg: Color32) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.style_mut(|s| {
+        s.animation_time = 0.0;
+        s.spacing.item_spacing = vec2(10.0, 10.0);
+        s.visuals.panel_fill = bg;
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(17.0));
+        s.text_styles
+            .insert(TextStyle::Button, FontId::proportional(19.0));
+        s.text_styles
+            .insert(TextStyle::Heading, FontId::proportional(26.0));
+    });
+}
+
+impl RemoteApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let theme = Theme::load();
+        apply_style(&cc.egui_ctx, theme.bg_color());
+        let bg_mtime = theme::background_mtime();
+        let bg_tex = theme::load_background_texture(&cc.egui_ctx);
+        let screen = match Config::load() {
+            Some(cfg) => remote_screen(cfg, &cc.egui_ctx),
+            None => Screen::Setup(Setup::new(None)),
+        };
+        Self {
+            screen,
+            theme,
+            bg_tex,
+            bg_mtime,
+            watch_bg_until: None,
+            last_bg_check: Instant::now(),
+            last_frame: Instant::now(),
+        }
+    }
+
+    fn reload_background(&mut self, ctx: &egui::Context) {
+        self.bg_mtime = theme::background_mtime();
+        self.bg_tex = theme::load_background_texture(ctx);
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                if theme::import_background_from_file(&path).is_ok() {
+                    self.reload_background(ctx);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn paint_background(&self, ctx: &egui::Context) {
+        let rect = ctx.screen_rect();
+        let p = ctx.layer_painter(egui::LayerId::background());
+        if let Some((tex, dims)) = &self.bg_tex {
+            let uv = theme::cover_uv(rect.size(), *dims);
+            p.image(tex.id(), rect, uv, Color32::WHITE);
+            let dim = (self.theme.bg_dim.clamp(0.0, 0.85) * 255.0).round() as u8;
+            if dim > 0 {
+                p.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(dim));
+            }
+        } else {
+            p.rect_filled(rect, CornerRadius::ZERO, self.theme.bg_color());
+        }
+    }
+}
+
+impl eframe::App for RemoteApp {
+    /// egui's shaders use `mediump` floats; with the default font atlas as wide as the GPU
+    /// allows (8k-16k texels) glyph UVs lose precision and letters come out clipped.
+    /// A 1024-wide atlas keeps the error under a texel.
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.max_texture_side = Some(1024);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let min_frame = Duration::from_millis(33);
+        let elapsed = self.last_frame.elapsed();
+        if elapsed < min_frame {
+            thread::sleep(min_frame - elapsed);
+        }
+        self.last_frame = Instant::now();
+
+        self.handle_dropped_files(ctx);
+
+        // Poll background.jpg mtime briefly after launching native Android/Linux photo picker
+        if let Some(until) = self.watch_bg_until {
+            if Instant::now() > until {
+                self.watch_bg_until = None;
+            } else if self.last_bg_check.elapsed() >= Duration::from_millis(350) {
+                self.last_bg_check = Instant::now();
+                let mt = theme::background_mtime();
+                if mt != self.bg_mtime {
+                    self.reload_background(ctx);
+                    self.watch_bg_until = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                }
+            }
+        }
+
+        let pal = Pal::from_theme(&self.theme, self.bg_tex.is_some());
+        self.paint_background(ctx);
+
+        let mut bg_dirty = false;
+        let mut next = None;
+        match &mut self.screen {
+            Screen::Setup(s) => {
+                if let Some(cfg) = s.ui(ctx, pal) {
+                    next = Some(remote_screen(cfg, ctx));
+                }
+            }
+            Screen::Remote(s) => {
+                let mut tc = ThemeCtrl {
+                    theme: &mut self.theme,
+                    has_bg: self.bg_tex.is_some(),
+                    bg_dirty: &mut bg_dirty,
+                    watch_bg_until: &mut self.watch_bg_until,
+                };
+                if remote_ui(ctx, pal, s, &mut tc) {
+                    next = Some(Screen::Setup(Setup::new(Some(s.cfg.clone()))));
+                }
+            }
+        }
+        if bg_dirty {
+            self.reload_background(ctx);
+        }
+        if let Some(n) = next {
+            self.screen = n;
+        }
+    }
+}

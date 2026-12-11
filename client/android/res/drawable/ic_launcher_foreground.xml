@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Sleek remote body outline -->
+    <path
+        android:fillColor="#1E2533"
+        android:strokeColor="#4C8DFF"
+        android:strokeWidth="2.5"
+        android:pathData="M42,27 h24 a7,7 0 0,1 7,7 v40 a7,7 0 0,1 -7,7 h-24 a7,7 0 0,1 -7,-7 v-40 a7,7 0 0,1 7,-7 z" />
+    <!-- Red power button -->
+    <path
+        android:fillColor="#E52E2E"
+        android:pathData="M46,35 A3.5,3.5 0 1,0 46,42 A3.5,3.5 0 1,0 46,35 Z" />
+    <!-- D-pad ring -->
+    <path
+        android:fillColor="#2E3A50"
+        android:pathData="M54,44 A11,11 0 1,0 54,66 A11,11 0 1,0 54,44 Z" />
+    <!-- OK center button -->
+    <path
+        android:fillColor="#4C8DFF"
+        android:pathData="M54,50.5 A4.5,4.5 0 1,0 54,59.5 A4.5,4.5 0 1,0 54,50.5 Z" />
+    <!-- Bottom indicator pills -->
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M43,71 h6 a1.5,1.5 0 0,1 0,3 h-6 a1.5,1.5 0 0,1 0,-3 z" />
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M59,71 h6 a1.5,1.5 0 0,1 0,3 h-6 a1.5,1.5 0 0,1 0,-3 z" />
+</vector>
