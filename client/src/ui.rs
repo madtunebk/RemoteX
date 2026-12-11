@@ -1123,11 +1123,27 @@ fn section_label(ui: &mut Ui, text: &str) {
     );
 }
 
+/// Frosted-glass card helper for structured Settings subpages.
+fn glass_card(ui: &mut Ui, pal: Pal, add_contents: impl FnOnce(&mut Ui)) {
+    let [r, g, b, a] = pal.btn.to_srgba_unmultiplied();
+    let fill = Color32::from_rgba_unmultiplied(r, g, b, a.min(205));
+    let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
+    Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
 /// Dedicated Privacy Policy, Terms of Use & App Info page inside Settings.
 fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
     ui.horizontal(|ui| {
-        ui.allocate_ui(vec2(92.0, 38.0), |ui| {
-            if pill_ex(ui, pal, "< Back", pal.btn, 38.0, 15.0, true).clicked() {
+        ui.allocate_ui(vec2(86.0, 38.0), |ui| {
+            if pill_ex(ui, pal, "< Back", pal.btn, 38.0, 14.5, true).clicked() {
                 s.settings_view = SettingsView::Main;
             }
         });
@@ -1139,44 +1155,130 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
                 .color(Color32::WHITE),
         );
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
+
+    let bullet = |ui: &mut Ui, accent: Color32, title: &str, desc: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("●").size(9.0).color(accent));
+            ui.label(
+                RichText::new(title)
+                    .size(13.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(15.0);
+            ui.label(
+                RichText::new(desc)
+                    .size(12.5)
+                    .color(Color32::from_gray(190)),
+            );
+        });
+        ui.add_space(4.0);
+    };
 
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            let body = |ui: &mut Ui, txt: &str| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            // Card 1: App identity + license badge
+            glass_card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("RemoteX")
+                            .size(18.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal.accent)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(text_on(pal.accent)),
+                            );
+                        });
+                });
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(txt)
-                        .size(14.0)
-                        .color(Color32::from_gray(205)),
+                    RichText::new("Native remote control for Philips JointSpace v6 TVs.")
+                        .size(13.0)
+                        .color(Color32::from_gray(200)),
                 );
-            };
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("PolyForm Noncommercial License 1.0.0 · Source-Available")
+                        .size(12.0)
+                        .color(pal.accent),
+                );
+            });
 
-            section_label(ui, "About RemoteX");
-            body(
-                ui,
-                &format!(
-                    "RemoteX v{} — Fast native remote control for Philips JointSpace v6 TVs.\nLicensed under PolyForm Noncommercial 1.0.0 (source-available, personal/non-commercial use).",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            );
-            ui.add_space(8.0);
+            // Card 2: Privacy Policy
+            glass_card(ui, pal, |ui| {
+                ui.label(
+                    RichText::new("Privacy Policy")
+                        .size(15.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(6.0);
+                bullet(
+                    ui,
+                    pal.green,
+                    "Zero data collection",
+                    "No analytics, telemetry, tracking, crash reports, or accounts.",
+                );
+                bullet(
+                    ui,
+                    pal.green,
+                    "100% local Wi-Fi",
+                    "Commands go directly from this device to your TV. No cloud servers.",
+                );
+                bullet(
+                    ui,
+                    pal.green,
+                    "Stored only on your device",
+                    "Pairing keys, favorites, themes, and custom photos stay local.",
+                );
+            });
 
-            section_label(ui, "Privacy Policy");
-            body(
-                ui,
-                "RemoteX does not collect, transmit, sell, or share any personal data, analytics, telemetry, or crash reports. There are no ads, accounts, or cloud servers.\n\n\
-All network communication stays strictly on your local Wi-Fi network between this device and your TV. Pairing keys, favorite apps, and theme preferences are stored locally on your device only.",
-            );
-            ui.add_space(8.0);
-
-            section_label(ui, "Terms of Use & Disclaimer");
-            body(
-                ui,
-                "RemoteX is an independent, unofficial source-available project and is not affiliated with, endorsed by, or connected to Philips or TP Vision. All trademarks belong to their respective owners.\n\n\
-Free for personal, non-commercial use. Commercial exploitation, resale, or ad monetization without the author's written permission is prohibited.\n\n\
-This software is provided \"as is\", without warranty of any kind. You are responsible for ensuring you have permission to control devices on your local network.",
-            );
+            // Card 3: Terms & License
+            glass_card(ui, pal, |ui| {
+                ui.label(
+                    RichText::new("Terms of Use & License")
+                        .size(15.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(6.0);
+                bullet(
+                    ui,
+                    pal.accent,
+                    "Personal & non-commercial use",
+                    "Free to use, study, and modify for personal purposes. Commercial use, resale, or ad monetization requires written permission from the author.",
+                );
+                bullet(
+                    ui,
+                    pal.yellow,
+                    "Unofficial project",
+                    "Not affiliated with or endorsed by Philips or TP Vision. All trademarks belong to their respective owners.",
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Provided \"as is\", without warranty of any kind.")
+                        .size(12.0)
+                        .italics()
+                        .color(Color32::from_gray(165)),
+                );
+            });
         });
 }
 
