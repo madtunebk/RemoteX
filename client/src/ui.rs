@@ -1102,7 +1102,6 @@ enum SettingsIcon {
     Tv,
     Power,
     Screen,
-    Ambilight,
     Broadcast,
     Sliders,
     Aspect,
@@ -1186,14 +1185,6 @@ fn paint_settings_icon(p: &egui::Painter, rect: egui::Rect, icon: SettingsIcon, 
             let screen = egui::Rect::from_center_size(c, vec2(15.0, 10.5));
             p.rect_stroke(screen, CornerRadius::same(2), st, egui::StrokeKind::Inside);
             p.line_segment([c + vec2(-6.5, 5.5), c + vec2(6.5, -5.5)], st);
-        }
-        SettingsIcon::Ambilight => {
-            let inner = egui::Rect::from_center_size(c, vec2(8.0, 6.0));
-            p.rect_stroke(inner, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, -8.5)], st);
-            p.line_segment([c + vec2(0.0, 6.0), c + vec2(0.0, 8.5)], st);
-            p.line_segment([c + vec2(-6.5, 0.0), c + vec2(-9.0, 0.0)], st);
-            p.line_segment([c + vec2(6.5, 0.0), c + vec2(9.0, 0.0)], st);
         }
         SettingsIcon::Broadcast => {
             let box_r = egui::Rect::from_center_size(c + vec2(0.0, 2.0), vec2(14.0, 9.5));
@@ -1970,25 +1961,6 @@ fn connected_device_card(ui: &mut Ui, pal: Pal, s: &RemoteState, connected: Opti
         });
 }
 
-fn ambi_label(style: Option<&str>) -> &'static str {
-    match style {
-        Some("OFF") => "Off",
-        Some("FOLLOW_VIDEO") => "Video",
-        Some("FOLLOW_AUDIO") => "Audio",
-        Some("Lounge light") => "Lounge",
-        _ => "Auto",
-    }
-}
-
-fn next_ambi_style(style: Option<&str>) -> &'static str {
-    match style {
-        Some("OFF") => "FOLLOW_VIDEO",
-        Some("FOLLOW_VIDEO") => "FOLLOW_AUDIO",
-        Some("FOLLOW_AUDIO") => "Lounge light",
-        _ => "OFF",
-    }
-}
-
 fn active_preset_name(theme: &Theme) -> &'static str {
     PRESETS
         .iter()
@@ -2021,16 +1993,9 @@ fn settings_tab(
         SettingsView::Main => {}
     }
 
-    let (connected, apps_supported, ambi_supported, ambi_style, screen_supported, screen_on) = {
+    let (connected, apps_supported) = {
         let sh = lock(&s.tv.shared);
-        (
-            sh.connected,
-            sh.apps_supported,
-            sh.ambilight_supported,
-            sh.ambi_style.clone(),
-            sh.screen_supported,
-            sh.screen_on,
-        )
+        (sh.connected, sh.apps_supported)
     };
 
     egui::ScrollArea::vertical()
@@ -2069,42 +2034,6 @@ fn settings_tab(
                 .clicked()
                 {
                     s.tv.send(Cmd::Wake);
-                }
-
-                if screen_supported {
-                    settings_divider(ui);
-                    let is_off = screen_on == Some(false);
-                    if settings_row(
-                        ui,
-                        pal,
-                        SettingsIcon::Screen,
-                        "Screen off",
-                        Some("Audio only with dark display"),
-                        RowTrailing::Switch(is_off),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        s.tv.send(Cmd::SetScreen(is_off));
-                    }
-                }
-
-                if ambi_supported {
-                    settings_divider(ui);
-                    let cur = ambi_label(ambi_style.as_deref());
-                    if settings_row(
-                        ui,
-                        pal,
-                        SettingsIcon::Ambilight,
-                        "Ambilight",
-                        Some("Tap to cycle mode"),
-                        RowTrailing::ValueChevron(cur),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        s.tv.send(Cmd::AmbiStyle(next_ambi_style(ambi_style.as_deref())));
-                    }
                 }
 
                 settings_divider(ui);
@@ -2283,7 +2212,7 @@ fn remote_ui(ctx: &egui::Context, pal: Pal, s: &mut RemoteState, tc: &mut ThemeC
     if s.tab != RemoteTab::Settings {
         s.settings_view = SettingsView::Main;
     }
-    if matches!(s.tab, RemoteTab::Media | RemoteTab::Settings) && s.tab != s.prev_tab {
+    if s.tab == RemoteTab::Media && s.prev_tab != RemoteTab::Media {
         s.tv.send(Cmd::LoadVolume);
         s.tv.send(Cmd::LoadAmbiStyle);
         s.tv.send(Cmd::LoadScreenState);
