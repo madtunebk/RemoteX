@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
 import android.view.Window;
@@ -77,6 +78,23 @@ public class TvRemoteActivity extends NativeActivity {
         } else {
             super.onBackPressed();
         }
+    }
+
+    /** Called from Rust via JNI to open Android's native Cast / Wireless Display picker. */
+    public void openCastSettings() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivity(new Intent(Settings.ACTION_CAST_SETTINGS));
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
     }
 
     /** Called from Rust via JNI for crisp tactile feedback on button taps. */

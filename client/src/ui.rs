@@ -416,13 +416,6 @@ enum SettingsView {
     Legal,
 }
 
-/// Height for one weight unit so `weights` rows (plus gaps) exactly fill the free height.
-fn unit_h(ui: &Ui, weights: &[f32], max: f32) -> f32 {
-    let gap = ui.spacing().item_spacing.y;
-    let total: f32 = weights.iter().sum();
-    ((ui.available_height() - gap * (weights.len() as f32 - 1.0)) / total).clamp(28.0, max)
-}
-
 struct ThemeCtrl<'a> {
     theme: &'a mut Theme,
     has_bg: bool,
@@ -656,39 +649,127 @@ fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
     }
 }
 
-/// Playback and TV-function keys; sized cleanly without stretching into giant slabs.
-fn media_tab(ui: &mut Ui, k: &mut Keys) {
-    let pal = k.pal;
-    let h = unit_h(ui, &[1.0, 1.0, 1.0, 0.7], 86.0);
-    ui.columns(3, |c| {
-        k.key(&mut c[0], "Rew", "Rewind", pal.btn, h, false);
-        k.key(&mut c[1], "Play", "Play", pal.green, h, false);
-        k.key(&mut c[2], "FF", "FastForward", pal.btn, h, false);
-    });
-    ui.columns(3, |c| {
-        k.key(&mut c[0], "Pause", "Pause", pal.btn, h, false);
-        k.key(&mut c[1], "Rec", "Record", pal.red, h, false);
-        k.key(&mut c[2], "Stop", "Stop", pal.btn, h, false);
-    });
-    ui.columns(4, |c| {
-        k.key(&mut c[0], "Info", "Info", pal.btn, h, false);
-        k.key(&mut c[1], "Guide", "Find", pal.btn, h, false);
-        k.key(&mut c[2], "Text", "Teletext", pal.btn, h, false);
-        k.key(&mut c[3], "Sub", "Subtitle", pal.btn, h, false);
-    });
-    ui.columns(4, |c| {
-        k.key(&mut c[0], "Red", "RedColour", pal.red, h * 0.6, false);
-        k.key(&mut c[1], "Green", "GreenColour", pal.green, h * 0.6, false);
-        k.key(
-            &mut c[2],
-            "Yellow",
-            "YellowColour",
-            pal.yellow,
-            h * 0.6,
-            false,
-        );
-        k.key(&mut c[3], "Blue", "BlueColour", pal.accent, h * 0.6, false);
-    });
+/// Frosted-glass Movie/Music Media hub: Playback, Audio & Display, Ambilight, and TV/Colour keys.
+fn media_tab(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
+    let (ambi_supported, ambi_style, screen_supported, screen_on) = {
+        let sh = lock(&s.tv.shared);
+        (
+            sh.ambilight_supported,
+            sh.ambi_style.clone(),
+            sh.screen_supported,
+            sh.screen_on,
+        )
+    };
+    let h = 48.0;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            // Card 1: Playback controls
+            glass_card(ui, pal, |ui| {
+                section_label(ui, "Playback");
+                let mut k = Keys {
+                    tv: &s.tv,
+                    hold: &mut s.hold,
+                    pal,
+                };
+                ui.columns(3, |c| {
+                    k.key(&mut c[0], "Rew", "Rewind", pal.btn, h, false);
+                    k.key(&mut c[1], "Play", "Play", pal.green, h, false);
+                    k.key(&mut c[2], "FF", "FastForward", pal.btn, h, false);
+                });
+                ui.columns(3, |c| {
+                    k.key(&mut c[0], "Pause", "Pause", pal.btn, h, false);
+                    k.key(&mut c[1], "Rec", "Record", pal.red, h, false);
+                    k.key(&mut c[2], "Stop", "Stop", pal.btn, h, false);
+                });
+            });
+
+            // Card 2: Audio & Display (Volume slider + Screen Off + Cast Screen)
+            glass_card(ui, pal, |ui| {
+                volume_slider(ui, pal, &s.tv, &mut s.vol_drag, &mut s.vol_sent);
+                ui.add_space(4.0);
+                let is_off = screen_on == Some(false);
+                let (scr_lbl, scr_col) = if is_off {
+                    ("Screen On", pal.yellow)
+                } else {
+                    ("Screen Off", pal.btn)
+                };
+                ui.columns(2, |c| {
+                    if pill_ex(
+                        &mut c[0],
+                        pal,
+                        scr_lbl,
+                        scr_col,
+                        44.0,
+                        14.5,
+                        screen_supported,
+                    )
+                    .clicked()
+                    {
+                        s.tv.send(Cmd::SetScreen(is_off));
+                    }
+                    #[cfg(target_os = "android")]
+                    if pill_ex(&mut c[1], pal, "Cast Screen", pal.accent, 44.0, 14.5, true)
+                        .clicked()
+                    {
+                        crate::open_cast_settings();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if pill_ex(&mut c[1], pal, "Watch TV", pal.btn, 44.0, 14.5, true).clicked() {
+                        s.tv.send(Cmd::Key("WatchTV".into()));
+                    }
+                });
+            });
+
+            // Card 3: Ambilight (only shown if TV supports it)
+            if ambi_supported {
+                glass_card(ui, pal, |ui| {
+                    section_label(ui, "Ambilight");
+                    ui.columns(4, |c| {
+                        for (i, (label, style)) in [
+                            ("Off", "OFF"),
+                            ("Video", "FOLLOW_VIDEO"),
+                            ("Audio", "FOLLOW_AUDIO"),
+                            ("Lounge", "Lounge light"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let active = ambi_style.as_deref() == Some(style);
+                            let fill = if active { pal.accent } else { pal.btn };
+                            if pill_ex(&mut c[i], pal, label, fill, 44.0, 14.0, true).clicked() {
+                                s.tv.send(Cmd::AmbiStyle(style));
+                            }
+                        }
+                    });
+                });
+            }
+
+            // Card 4: Broadcast & Colour keys
+            glass_card(ui, pal, |ui| {
+                section_label(ui, "Broadcast & Colour");
+                let mut k = Keys {
+                    tv: &s.tv,
+                    hold: &mut s.hold,
+                    pal,
+                };
+                ui.columns(4, |c| {
+                    k.key(&mut c[0], "Info", "Info", pal.btn, 44.0, false);
+                    k.key(&mut c[1], "Guide", "Find", pal.btn, 44.0, false);
+                    k.key(&mut c[2], "Text", "Teletext", pal.btn, 44.0, false);
+                    k.key(&mut c[3], "Sub", "Subtitle", pal.btn, 44.0, false);
+                });
+                ui.columns(4, |c| {
+                    k.key(&mut c[0], "Red", "RedColour", pal.red, 38.0, false);
+                    k.key(&mut c[1], "Green", "GreenColour", pal.green, 38.0, false);
+                    k.key(&mut c[2], "Yellow", "YellowColour", pal.yellow, 38.0, false);
+                    k.key(&mut c[3], "Blue", "BlueColour", pal.accent, 38.0, false);
+                });
+            });
+        });
 }
 
 /// Touch-friendly horizontal slider used for Volume and Appearance settings.
@@ -1123,10 +1204,15 @@ fn section_label(ui: &mut Ui, text: &str) {
     );
 }
 
-/// Frosted-glass card helper for structured Settings subpages.
+/// Frosted-glass card helper for structured Media & Settings views.
 fn glass_card(ui: &mut Ui, pal: Pal, add_contents: impl FnOnce(&mut Ui)) {
     let [r, g, b, a] = pal.btn.to_srgba_unmultiplied();
-    let fill = Color32::from_rgba_unmultiplied(r, g, b, a.min(205));
+    let fill = Color32::from_rgba_unmultiplied(
+        r.saturating_sub(14),
+        g.saturating_sub(14),
+        b.saturating_sub(14),
+        a.min(180),
+    );
     let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
     Frame::new()
         .fill(fill)
@@ -1458,7 +1544,7 @@ fn remote_ui(ctx: &egui::Context, pal: Pal, s: &mut RemoteState, tc: &mut ThemeC
     if s.tab != RemoteTab::Settings {
         s.settings_view = SettingsView::Main;
     }
-    if s.tab == RemoteTab::Settings && s.prev_tab != RemoteTab::Settings {
+    if matches!(s.tab, RemoteTab::Media | RemoteTab::Settings) && s.tab != s.prev_tab {
         s.tv.send(Cmd::LoadVolume);
         s.tv.send(Cmd::LoadAmbiStyle);
         s.tv.send(Cmd::LoadScreenState);
@@ -1484,14 +1570,7 @@ fn remote_ui(ctx: &egui::Context, pal: Pal, s: &mut RemoteState, tc: &mut ThemeC
                     main_tab(ui, &mut k, &s.favs_cache);
                 }
                 RemoteTab::Apps => apps_tab(ui, pal, &s.tv, &s.apps_cache, &mut s.apps_page),
-                RemoteTab::Media => {
-                    let mut k = Keys {
-                        tv: &s.tv,
-                        hold: &mut s.hold,
-                        pal,
-                    };
-                    media_tab(ui, &mut k);
-                }
+                RemoteTab::Media => media_tab(ui, pal, s),
                 RemoteTab::Settings => settings_tab(ui, pal, s, tc, &mut go_setup),
             }
         });

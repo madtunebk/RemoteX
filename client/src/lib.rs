@@ -90,6 +90,35 @@ fn with_activity_jni<T>(
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn open_cast_settings() {
+    use std::ffi::CStr;
+    let _ = with_activity_jni(|env, activity| unsafe {
+        let cls = ((**env).GetObjectClass?)(env, activity);
+        if cls.is_null() {
+            return None;
+        }
+        let name = CStr::from_bytes_with_nul(b"openCastSettings\0").ok()?;
+        let sig = CStr::from_bytes_with_nul(b"()V\0").ok()?;
+        let mid = ((**env).GetMethodID?)(env, cls, name.as_ptr(), sig.as_ptr());
+        if mid.is_null() {
+            if let Some(clear) = (**env).ExceptionClear {
+                clear(env);
+            }
+            return None;
+        }
+        ((**env).CallVoidMethod?)(env, activity, mid);
+        if let Some(check) = (**env).ExceptionCheck {
+            if check(env) != 0 {
+                if let Some(clear) = (**env).ExceptionClear {
+                    clear(env);
+                }
+            }
+        }
+        Some(())
+    });
+}
+
+#[cfg(target_os = "android")]
 pub(crate) fn haptic_tap() {
     use std::ffi::CStr;
     if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
