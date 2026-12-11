@@ -23,6 +23,24 @@ pub(crate) fn android_consume_back() -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
+pub(crate) fn android_consume_memory_trim() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn android_consume_photo_picker_done() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn android_is_paused() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn android_refresh_insets_if_dirty() {}
+
+#[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([340.0, 700.0]),
@@ -42,8 +60,14 @@ static ANDROID_APP: std::sync::OnceLock<android_activity::AndroidApp> = std::syn
 static LAST_CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
+/// Cached `(top_dp << 8) | bottom_dp`, 0 when not yet resolved.
+static CACHED_INSETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "android")]
+/// Runs `f` with a valid `(JNIEnv, activity, activity_class)` and always releases the
+/// local class reference via `DeleteLocalRef` to prevent ART local-ref table overflow.
 fn with_activity_jni<T>(
-    f: impl FnOnce(*mut jni_sys::JNIEnv, jni_sys::jobject) -> Option<T>,
+    f: impl FnOnce(*mut jni_sys::JNIEnv, jni_sys::jobject, jni_sys::jclass) -> Option<T>,
 ) -> Option<T> {
     use std::ffi::c_void;
 
@@ -78,7 +102,16 @@ fn with_activity_jni<T>(
             return None;
         }
 
-        let res = f(env, activity);
+        let cls = ((**env).GetObjectClass?)(env, activity);
+        let res = if cls.is_null() {
+            None
+        } else {
+            let out = f(env, activity, cls);
+            if let Some(del) = (**env).DeleteLocalRef {
+                del(env, cls);
+            }
+            out
+        };
 
         if attached {
             if let Some(detach) = (**vm).DetachCurrentThread {
@@ -90,124 +123,46 @@ fn with_activity_jni<T>(
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn open_cast_settings() {
-    use std::ffi::CStr;
-    let _ = with_activity_jni(|env, activity| unsafe {
-        let cls = ((**env).GetObjectClass?)(env, activity);
-        if cls.is_null() {
-            return None;
-        }
-        let name = CStr::from_bytes_with_nul(b"openCastSettings\0").ok()?;
-        let sig = CStr::from_bytes_with_nul(b"()V\0").ok()?;
-        let mid = ((**env).GetMethodID?)(env, cls, name.as_ptr(), sig.as_ptr());
-        if mid.is_null() {
+unsafe fn clear_jni_exception(env: *mut jni_sys::JNIEnv) -> bool {
+    if let Some(check) = (**env).ExceptionCheck {
+        if check(env) != 0 {
             if let Some(clear) = (**env).ExceptionClear {
                 clear(env);
             }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "android")]
+fn call_void_noargs(method: &std::ffi::CStr) -> bool {
+    with_activity_jni(|env, activity, cls| unsafe {
+        let mid = ((**env).GetMethodID?)(env, cls, method.as_ptr(), c"()V".as_ptr());
+        if mid.is_null() {
+            clear_jni_exception(env);
             return None;
         }
         ((**env).CallVoidMethod?)(env, activity, mid);
-        if let Some(check) = (**env).ExceptionCheck {
-            if check(env) != 0 {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-            }
+        if clear_jni_exception(env) {
+            return None;
         }
         Some(())
-    });
+    })
+    .is_some()
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn haptic_tap() {
-    use std::ffi::CStr;
-    if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    let _ = with_activity_jni(|env, activity| unsafe {
-        let cls = ((**env).GetObjectClass?)(env, activity);
-        if cls.is_null() {
-            return None;
-        }
-        let name = CStr::from_bytes_with_nul(b"hapticTap\0").ok()?;
-        let sig = CStr::from_bytes_with_nul(b"()V\0").ok()?;
-        let mid = ((**env).GetMethodID?)(env, cls, name.as_ptr(), sig.as_ptr());
+fn call_bool_noargs(method: &std::ffi::CStr) -> bool {
+    with_activity_jni(|env, activity, cls| unsafe {
+        let mid = ((**env).GetMethodID?)(env, cls, method.as_ptr(), c"()Z".as_ptr());
         if mid.is_null() {
-            if let Some(clear) = (**env).ExceptionClear {
-                clear(env);
-            }
-            return None;
-        }
-        ((**env).CallVoidMethod?)(env, activity, mid);
-        if let Some(check) = (**env).ExceptionCheck {
-            if check(env) != 0 {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-            }
-        }
-        Some(())
-    });
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn android_set_can_go_back(can_go_back: bool) {
-    use std::ffi::CStr;
-    if LAST_CAN_GO_BACK.swap(can_go_back, Ordering::Relaxed) == can_go_back {
-        return;
-    }
-    let _ = with_activity_jni(|env, activity| unsafe {
-        let cls = ((**env).GetObjectClass?)(env, activity);
-        if cls.is_null() {
-            return None;
-        }
-        let name = CStr::from_bytes_with_nul(b"setCanGoBack\0").ok()?;
-        let sig = CStr::from_bytes_with_nul(b"(Z)V\0").ok()?;
-        let mid = ((**env).GetMethodID?)(env, cls, name.as_ptr(), sig.as_ptr());
-        if mid.is_null() {
-            if let Some(clear) = (**env).ExceptionClear {
-                clear(env);
-            }
-            return None;
-        }
-        let arg: jni_sys::jboolean = if can_go_back { 1 } else { 0 };
-        ((**env).CallVoidMethod?)(env, activity, mid, arg as std::ffi::c_int);
-        if let Some(check) = (**env).ExceptionCheck {
-            if check(env) != 0 {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-            }
-        }
-        Some(())
-    });
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn android_consume_back() -> bool {
-    use std::ffi::CStr;
-    with_activity_jni(|env, activity| unsafe {
-        let cls = ((**env).GetObjectClass?)(env, activity);
-        if cls.is_null() {
-            return None;
-        }
-        let name = CStr::from_bytes_with_nul(b"consumeBackPress\0").ok()?;
-        let sig = CStr::from_bytes_with_nul(b"()Z\0").ok()?;
-        let mid = ((**env).GetMethodID?)(env, cls, name.as_ptr(), sig.as_ptr());
-        if mid.is_null() {
-            if let Some(clear) = (**env).ExceptionClear {
-                clear(env);
-            }
+            clear_jni_exception(env);
             return None;
         }
         let v = ((**env).CallBooleanMethod?)(env, activity, mid);
-        if let Some(check) = (**env).ExceptionCheck {
-            if check(env) != 0 {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-                return Some(false);
-            }
+        if clear_jni_exception(env) {
+            return Some(false);
         }
         Some(v != 0)
     })
@@ -215,157 +170,102 @@ pub(crate) fn android_consume_back() -> bool {
 }
 
 #[cfg(target_os = "android")]
-/// Queries real top/bottom safe-area insets (in dp) from `TvRemoteActivity.getSafeInsetsDp()`.
-pub(crate) fn android_safe_insets() -> Option<(i8, i8)> {
-    use std::ffi::{c_void, CStr};
+pub(crate) fn open_cast_settings() {
+    let _ = call_void_noargs(c"openCastSettings");
+}
 
-    let app = ANDROID_APP.get()?;
-    let vm = app.vm_as_ptr() as *mut jni_sys::JavaVM;
-    let activity = app.activity_as_ptr() as jni_sys::jobject;
-    if vm.is_null() || activity.is_null() {
-        return None;
+#[cfg(target_os = "android")]
+pub(crate) fn haptic_tap() {
+    if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
+        return;
     }
+    let _ = call_void_noargs(c"hapticTap");
+}
 
-    unsafe {
-        let mut env: *mut jni_sys::JNIEnv = std::ptr::null_mut();
-        let get_env = (**vm).GetEnv?;
-        let status = get_env(
-            vm,
-            &mut env as *mut *mut jni_sys::JNIEnv as *mut *mut c_void,
-            jni_sys::JNI_VERSION_1_6 as jni_sys::jint,
-        );
-        let mut attached = false;
-        if status == jni_sys::JNI_EDETACHED {
-            let attach = (**vm).AttachCurrentThread?;
-            if attach(
-                vm,
-                &mut env as *mut *mut jni_sys::JNIEnv as *mut *mut c_void,
-                std::ptr::null_mut(),
-            ) != jni_sys::JNI_OK
-            {
-                return None;
-            }
-            attached = true;
-        } else if status != jni_sys::JNI_OK {
+#[cfg(target_os = "android")]
+pub(crate) fn android_set_can_go_back(can_go_back: bool) {
+    if LAST_CAN_GO_BACK.swap(can_go_back, Ordering::Relaxed) == can_go_back {
+        return;
+    }
+    let _ = with_activity_jni(|env, activity, cls| unsafe {
+        let mid = ((**env).GetMethodID?)(env, cls, c"setCanGoBack".as_ptr(), c"(Z)V".as_ptr());
+        if mid.is_null() {
+            clear_jni_exception(env);
             return None;
         }
+        let arg: jni_sys::jboolean = if can_go_back { 1 } else { 0 };
+        ((**env).CallVoidMethod?)(env, activity, mid, arg as std::ffi::c_int);
+        clear_jni_exception(env);
+        Some(())
+    });
+}
 
-        let res = (|| -> Option<(i8, i8)> {
-            let get_cls = (**env).GetObjectClass?;
-            let cls = get_cls(env, activity);
-            if cls.is_null() {
-                return None;
-            }
-            let get_mid = (**env).GetMethodID?;
-            let name = CStr::from_bytes_with_nul(b"getSafeInsetsDp\0").ok()?;
-            let sig = CStr::from_bytes_with_nul(b"()J\0").ok()?;
-            let mid = get_mid(env, cls, name.as_ptr(), sig.as_ptr());
-            if mid.is_null() {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-                return None;
-            }
-            let call_long = (**env).CallLongMethod?;
-            let packed = call_long(env, activity, mid);
-            if let Some(check) = (**env).ExceptionCheck {
-                if check(env) != 0 {
-                    if let Some(clear) = (**env).ExceptionClear {
-                        clear(env);
-                    }
-                    return None;
-                }
-            }
-            if packed == 0 {
-                return None;
-            }
-            let top = ((packed >> 32) as i64).clamp(14, 120) as i8;
-            let bottom = ((packed & 0xffff_ffff) as i64).clamp(14, 120) as i8;
-            Some((top, bottom))
-        })();
+#[cfg(target_os = "android")]
+pub(crate) fn android_consume_back() -> bool {
+    call_bool_noargs(c"consumeBackPress")
+}
 
-        if attached {
-            if let Some(detach) = (**vm).DetachCurrentThread {
-                detach(vm);
-            }
-        }
-        res
+#[cfg(target_os = "android")]
+pub(crate) fn android_consume_memory_trim() -> bool {
+    call_bool_noargs(c"consumeMemoryTrim")
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_consume_photo_picker_done() -> bool {
+    call_bool_noargs(c"consumePhotoPickerDone")
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_is_paused() -> bool {
+    call_bool_noargs(c"isActivityPaused")
+}
+
+#[cfg(target_os = "android")]
+/// Invalidates cached `WindowInsets` whenever Android's `OnApplyWindowInsetsListener`
+/// or `onResume` signals an inset change.
+pub(crate) fn android_refresh_insets_if_dirty() {
+    if call_bool_noargs(c"consumeInsetsDirty") {
+        CACHED_INSETS.store(0, Ordering::Relaxed);
     }
+}
+
+#[cfg(target_os = "android")]
+/// Queries and caches real top/bottom safe-area insets (in dp) from `TvRemoteActivity`.
+pub(crate) fn android_safe_insets() -> Option<(i8, i8)> {
+    let cached = CACHED_INSETS.load(Ordering::Relaxed);
+    if cached != 0 {
+        let top = ((cached >> 8) & 0xff) as i8;
+        let bottom = (cached & 0xff) as i8;
+        return Some((top, bottom));
+    }
+    let res = with_activity_jni(|env, activity, cls| unsafe {
+        let mid = ((**env).GetMethodID?)(env, cls, c"getSafeInsetsDp".as_ptr(), c"()J".as_ptr());
+        if mid.is_null() {
+            clear_jni_exception(env);
+            return None;
+        }
+        let packed = ((**env).CallLongMethod?)(env, activity, mid);
+        if clear_jni_exception(env) || packed == 0 {
+            return None;
+        }
+        let top = ((packed >> 32) as i64).clamp(14, 120) as i8;
+        let bottom = ((packed & 0xffff_ffff) as i64).clamp(14, 120) as i8;
+        Some((top, bottom))
+    });
+    if let Some((top, bottom)) = res {
+        let packed = ((top as u32) << 8) | (bottom as u32);
+        CACHED_INSETS.store(packed, Ordering::Relaxed);
+    }
+    res
 }
 
 #[cfg(target_os = "android")]
 /// Invokes `TvRemoteActivity.pickBackgroundImage()` via JNI.
 pub(crate) fn android_pick_image() -> Result<(), String> {
-    use std::ffi::{c_void, CStr};
-
-    let app = ANDROID_APP.get().ok_or("AndroidApp not initialized")?;
-    let vm = app.vm_as_ptr() as *mut jni_sys::JavaVM;
-    let activity = app.activity_as_ptr() as jni_sys::jobject;
-    if vm.is_null() || activity.is_null() {
-        return Err("missing JVM/Activity pointer".into());
-    }
-
-    unsafe {
-        let mut env: *mut jni_sys::JNIEnv = std::ptr::null_mut();
-        let get_env = (**vm).GetEnv.ok_or("missing GetEnv")?;
-        let status = get_env(
-            vm,
-            &mut env as *mut *mut jni_sys::JNIEnv as *mut *mut c_void,
-            jni_sys::JNI_VERSION_1_6 as jni_sys::jint,
-        );
-        let mut attached = false;
-        if status == jni_sys::JNI_EDETACHED {
-            let attach = (**vm)
-                .AttachCurrentThread
-                .ok_or("missing AttachCurrentThread")?;
-            if attach(
-                vm,
-                &mut env as *mut *mut jni_sys::JNIEnv as *mut *mut c_void,
-                std::ptr::null_mut(),
-            ) != jni_sys::JNI_OK
-            {
-                return Err("AttachCurrentThread failed".into());
-            }
-            attached = true;
-        } else if status != jni_sys::JNI_OK || env.is_null() {
-            return Err(format!("GetEnv failed ({status})"));
-        }
-
-        let res = (|| -> Result<(), String> {
-            let get_cls = (**env).GetObjectClass.ok_or("missing GetObjectClass")?;
-            let cls = get_cls(env, activity);
-            if cls.is_null() {
-                return Err("GetObjectClass returned null".into());
-            }
-            let get_mid = (**env).GetMethodID.ok_or("missing GetMethodID")?;
-            let name = CStr::from_bytes_with_nul(b"pickBackgroundImage\0").unwrap();
-            let sig = CStr::from_bytes_with_nul(b"()V\0").unwrap();
-            let mid = get_mid(env, cls, name.as_ptr(), sig.as_ptr());
-            if mid.is_null() {
-                if let Some(clear) = (**env).ExceptionClear {
-                    clear(env);
-                }
-                return Err("pickBackgroundImage method not found".into());
-            }
-            let call_void = (**env).CallVoidMethod.ok_or("missing CallVoidMethod")?;
-            call_void(env, activity, mid);
-            if let Some(check) = (**env).ExceptionCheck {
-                if check(env) != 0 {
-                    if let Some(clear) = (**env).ExceptionClear {
-                        clear(env);
-                    }
-                    return Err("Java exception launching photo picker".into());
-                }
-            }
-            Ok(())
-        })();
-
-        if attached {
-            if let Some(detach) = (**vm).DetachCurrentThread {
-                detach(vm);
-            }
-        }
-        res
+    if call_void_noargs(c"pickBackgroundImage") {
+        Ok(())
+    } else {
+        Err("could not launch Android photo picker".into())
     }
 }
 

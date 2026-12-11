@@ -33,8 +33,108 @@ public class TvRemoteActivity extends NativeActivity {
 
     private final AtomicBoolean canGoBack = new AtomicBoolean(false);
     private final AtomicBoolean backPending = new AtomicBoolean(false);
+    private final AtomicBoolean memoryTrimmed = new AtomicBoolean(false);
+    private final AtomicBoolean photoPickerDone = new AtomicBoolean(false);
+    private final AtomicBoolean activityPaused = new AtomicBoolean(false);
+    private final AtomicBoolean insetsDirty = new AtomicBoolean(true);
+    private volatile long lastInsetsPacked = 0L;
     private OnBackInvokedCallback backCallback;
     private boolean backCallbackRegistered = false;
+    private boolean insetsListenerAttached = false;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityPaused.set(false);
+        insetsDirty.set(true);
+        attachInsetsListener();
+    }
+
+    @Override
+    protected void onPause() {
+        activityPaused.set(true);
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            attachInsetsListener();
+            insetsDirty.set(true);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void attachInsetsListener() {
+        if (insetsListenerAttached) return;
+        Window w = getWindow();
+        if (w == null) return;
+        View decor = w.getDecorView();
+        if (decor == null) return;
+        insetsListenerAttached = true;
+        decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets wi) {
+                long packed = packInsets(wi);
+                if (packed != 0L && packed != lastInsetsPacked) {
+                    lastInsetsPacked = packed;
+                    insetsDirty.set(true);
+                }
+                return v.onApplyWindowInsets(wi);
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private long packInsets(WindowInsets wi) {
+        if (wi == null) return 0L;
+        int topPx;
+        int bottomPx;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets ins = wi.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            topPx = ins.top;
+            bottomPx = ins.bottom;
+        } else {
+            topPx = wi.getSystemWindowInsetTop();
+            bottomPx = wi.getSystemWindowInsetBottom();
+        }
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0f) density = 1f;
+        long topDp = Math.max(0L, Math.min(120L, Math.round(topPx / density)));
+        long bottomDp = Math.max(0L, Math.min(120L, Math.round(bottomPx / density)));
+        return (topDp << 32) | (bottomDp & 0xffffffffL);
+    }
+
+    /** Called from Rust via JNI to check if Android put the activity in the background. */
+    public boolean isActivityPaused() {
+        return activityPaused.get();
+    }
+
+    /** Called from Rust via JNI to check if Android reported new WindowInsets. */
+    public boolean consumeInsetsDirty() {
+        return insetsDirty.getAndSet(false);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
+            memoryTrimmed.set(true);
+        }
+    }
+
+    /** Called from Rust via JNI to check if Android requested memory trimming. */
+    public boolean consumeMemoryTrim() {
+        return memoryTrimmed.getAndSet(false);
+    }
+
+    /** Called from Rust via JNI to check if the native photo picker finished or was cancelled. */
+    public boolean consumePhotoPickerDone() {
+        return photoPickerDone.getAndSet(false);
+    }
 
     /** Called from Rust via JNI when UI has an internal screen/tab to navigate back from. */
     public void setCanGoBack(final boolean enabled) {
@@ -125,33 +225,20 @@ public class TvRemoteActivity extends NativeActivity {
      * Called from Rust via JNI to query real system-bar + display-cutout insets in dp.
      * Packs (topDp << 32) | (bottomDp & 0xffffffffL), or 0 if window is not attached yet.
      */
-    @SuppressWarnings("deprecation")
     public long getSafeInsetsDp() {
         try {
+            if (lastInsetsPacked != 0L) {
+                return lastInsetsPacked;
+            }
             Window w = getWindow();
             if (w == null) return 0L;
             View decor = w.getDecorView();
             if (decor == null) return 0L;
-            WindowInsets wi = decor.getRootWindowInsets();
-            if (wi == null) return 0L;
-
-            int topPx;
-            int bottomPx;
-            if (Build.VERSION.SDK_INT >= 30) {
-                Insets ins = wi.getInsets(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                topPx = ins.top;
-                bottomPx = ins.bottom;
-            } else {
-                topPx = wi.getSystemWindowInsetTop();
-                bottomPx = wi.getSystemWindowInsetBottom();
+            long packed = packInsets(decor.getRootWindowInsets());
+            if (packed != 0L) {
+                lastInsetsPacked = packed;
             }
-
-            float density = getResources().getDisplayMetrics().density;
-            if (density <= 0f) density = 1f;
-            long topDp = Math.max(0L, Math.min(120L, Math.round(topPx / density)));
-            long bottomDp = Math.max(0L, Math.min(120L, Math.round(bottomPx / density)));
-            return (topDp << 32) | (bottomDp & 0xffffffffL);
+            return packed;
         } catch (Exception e) {
             Log.w(TAG, "Failed to query WindowInsets", e);
             return 0L;
@@ -178,17 +265,26 @@ public class TvRemoteActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_IMAGE || resultCode != RESULT_OK || data == null) {
+        if (requestCode != REQ_PICK_IMAGE) {
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null) {
+            photoPickerDone.set(true);
             return;
         }
         final Uri uri = data.getData();
         if (uri == null) {
+            photoPickerDone.set(true);
             return;
         }
         new Thread(new Runnable() {
             @Override
             public void run() {
-                saveDownscaledBackground(uri);
+                try {
+                    saveDownscaledBackground(uri);
+                } finally {
+                    photoPickerDone.set(true);
+                }
             }
         }).start();
     }

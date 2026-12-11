@@ -175,10 +175,27 @@ pub fn clear_background() -> Result<(), String> {
     Ok(())
 }
 
-/// Decodes an image file, downscales to <=1024px on the long edge (safe for mobile GPUs),
-/// and saves it atomically as `background.jpg`.
+const MAX_IMPORT_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_IMPORT_DECODE_DIM: u32 = 8192;
+const MAX_IMPORT_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_BG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHED_BG_DIM: u32 = 2048;
+const MAX_CACHED_BG_ALLOC: u64 = 16 * 1024 * 1024;
+
+/// Decodes an image file with pre-allocation header/memory limits, downscales to <=1024px on the
+/// long edge (safe for mobile GPUs), and saves it atomically as `background.jpg`.
 pub fn import_background_from_file(src: &std::path::Path) -> Result<(), String> {
-    let img = image::open(src).map_err(|e| format!("can't read image: {e}"))?;
+    let meta = std::fs::metadata(src).map_err(|e| format!("can't read image: {e}"))?;
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err("image file too large (max 25 MB)".into());
+    }
+    let bytes = std::fs::read(src).map_err(|e| format!("can't read image: {e}"))?;
+    let img = tv::decode_bounded_image(
+        &bytes,
+        MAX_IMPORT_DECODE_DIM,
+        MAX_IMPORT_DECODE_DIM,
+        MAX_IMPORT_DECODE_ALLOC,
+    )?;
     let resized = if img.width().max(img.height()) > 1024 {
         img.resize(1024, 1024, image::imageops::FilterType::Triangle)
     } else {
@@ -199,10 +216,21 @@ pub fn import_background_from_file(src: &std::path::Path) -> Result<(), String> 
     })
 }
 
-/// Loads `background.jpg` into an egui texture if present.
+/// Loads `background.jpg` into an egui texture if present, enforcing pre-allocation bounds.
 pub fn load_background_texture(ctx: &egui::Context) -> Option<(egui::TextureHandle, [f32; 2])> {
-    let bytes = std::fs::read(background_path()).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let path = background_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_CACHED_BG_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let img = tv::decode_bounded_image(
+        &bytes,
+        MAX_CACHED_BG_DIM,
+        MAX_CACHED_BG_DIM,
+        MAX_CACHED_BG_ALLOC,
+    )
+    .ok()?;
     let resized = if img.width().max(img.height()) > 1024 {
         img.resize(1024, 1024, image::imageops::FilterType::Triangle)
     } else {

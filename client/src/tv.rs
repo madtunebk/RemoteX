@@ -1,16 +1,18 @@
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
+use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use digest_auth::{AuthContext, HttpMethod, WwwAuthenticateHeader};
 use hmac::{Hmac, Mac};
+use image::{DynamicImage, ImageReader, Limits};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +23,17 @@ use crate::discover;
 /// Well-known JointSpace pairing secret (same on all Philips Android TVs).
 const PAIR_SECRET_B64: &str =
     "ZmVay1EQVFOaZhwQ4Kv81ypLAZNczV9sG4KkseXWn1NEk6cXmPKO/MCa9sryslvLCFMnNe4Z4CPXztoowvhHvA==";
+
+/// Resource limits & backpressure caps.
+const MAX_PENDING_CMDS: usize = 16;
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ICON_FILE_BYTES: usize = 512 * 1024;
+const MAX_ICON_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ICONS_QUEUED: usize = 128;
+const MAX_ICON_DIM: u32 = 192;
+const MAX_ICON_DECODE_DIM: u32 = 2048;
+const MAX_ICON_DECODE_ALLOC: u64 = 16 * 1024 * 1024;
+const STALE_INTERACTIVE_CMD: Duration = Duration::from_millis(2500);
 
 fn default_port() -> u16 {
     1926
@@ -248,9 +261,91 @@ pub struct PairSession {
 fn tv_http() -> Result<Client, String> {
     Client::builder()
         .danger_accept_invalid_certs(true)
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| format!("http client: {e}"))
+}
+
+/// Reads at most `limit` bytes from `reader`, returning an error if the payload exceeds `limit`.
+pub(crate) fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((limit as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() > limit {
+        return Err(format!("response exceeded {limit} byte limit"));
+    }
+    Ok(buf)
+}
+
+/// Decodes an image from memory while enforcing header dimension and allocation limits
+/// **before** the decoder allocates a full pixel buffer.
+pub(crate) fn decode_bounded_image(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("image format error: {e}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("image decode rejected: {e}"))
+}
+
+/// Evicts oldest cached icon files under `root` when total disk usage exceeds `max_bytes`.
+/// Trims down to 75% of `max_bytes` so eviction does not thrash on every write.
+pub(crate) fn prune_icon_cache(root: &Path, max_bytes: u64) {
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    let Ok(hosts) = std::fs::read_dir(root) else {
+        return;
+    };
+    for host_entry in hosts.flatten() {
+        let p = host_entry.path();
+        if p.is_dir() {
+            if let Ok(files) = std::fs::read_dir(&p) {
+                for f in files.flatten() {
+                    if let Ok(meta) = f.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            total = total.saturating_add(len);
+                            entries.push((f.path(), len, mtime));
+                        }
+                    }
+                }
+            }
+        } else if let Ok(meta) = host_entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                entries.push((p, len, mtime));
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    let target = (max_bytes * 3) / 4;
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in entries {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 fn pair_signature(timestamp: u64, pin: &str) -> Result<String, String> {
@@ -562,7 +657,8 @@ impl Api {
                     }
                 }
             }
-            return Ok((status, resp.bytes().map(|b| b.to_vec()).unwrap_or_default()));
+            let body = read_bounded(resp, MAX_HTTP_BODY_BYTES).map_err(ApiError::Other)?;
+            return Ok((status, body));
         }
         self.prompt = None;
         Err(ApiError::Auth("401 Unauthorized (bad credentials?)".into()))
@@ -758,10 +854,27 @@ fn clear_missing_icon_cache(host: &str) {
 }
 
 fn set_icon(ctx: &egui::Context, shared: &Mutex<Shared>, id: &str, bytes: &[u8]) -> bool {
-    let Ok(img) = image::load_from_memory(bytes) else {
+    if bytes.len() > MAX_ICON_FILE_BYTES {
+        return false;
+    }
+    let Ok(img) = decode_bounded_image(
+        bytes,
+        MAX_ICON_DECODE_DIM,
+        MAX_ICON_DECODE_DIM,
+        MAX_ICON_DECODE_ALLOC,
+    ) else {
         return false;
     };
-    let rgba = img.to_rgba8();
+    let resized = if img.width().max(img.height()) > MAX_ICON_DIM {
+        img.resize(
+            MAX_ICON_DIM,
+            MAX_ICON_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     let tex = ctx.load_texture(format!("app-icon-{id}"), ci, egui::TextureOptions::LINEAR);
@@ -781,7 +894,7 @@ fn fetch_icon(api: &mut Api, host: &str, ctx: &egui::Context, shared: &Mutex<Sha
     let enc = percent_encode_segment(id);
     match api.get_bytes(&format!("applications/{enc}/icon")) {
         Ok((200, bytes)) => {
-            if set_icon(ctx, shared, id, &bytes) {
+            if bytes.len() <= MAX_ICON_FILE_BYTES && set_icon(ctx, shared, id, &bytes) {
                 let _ = std::fs::write(icon_cache_path(host, id), &bytes);
             }
         }
@@ -971,14 +1084,22 @@ fn handle(
                         s.apps_ver = s.apps_ver.wrapping_add(1);
                     }
                     ctx.request_repaint(); // buttons show now; icons pop in as they load
+                    prune_icon_cache(&app_data_dir().join("icons"), MAX_ICON_CACHE_BYTES);
                     icons.clear();
                     for id in ids {
-                        if let Ok(bytes) = std::fs::read(icon_cache_path(&cfg.host, &id)) {
-                            if set_icon(ctx, shared, &id, &bytes) {
-                                continue;
+                        let cache_path = icon_cache_path(&cfg.host, &id);
+                        if let Ok(meta) = std::fs::metadata(&cache_path) {
+                            if meta.len() <= MAX_ICON_FILE_BYTES as u64 {
+                                if let Ok(bytes) = std::fs::read(&cache_path) {
+                                    if set_icon(ctx, shared, &id, &bytes) {
+                                        continue;
+                                    }
+                                }
                             }
                         }
-                        if !icon_missing_path(&cfg.host, &id).exists() {
+                        if icons.len() < MAX_ICONS_QUEUED
+                            && !icon_missing_path(&cfg.host, &id).exists()
+                        {
                             icons.push_back(id);
                         }
                     }
@@ -1005,21 +1126,128 @@ fn handle(
     }
 }
 
+struct QueuedCmd {
+    cmd: Cmd,
+    enqueued_at: Instant,
+}
+
+impl Cmd {
+    /// Interactive commands expire quickly so buffered taps never fire unexpectedly after a stall.
+    fn is_interactive(&self) -> bool {
+        matches!(
+            self,
+            Cmd::Key(_) | Cmd::SetVolume(_) | Cmd::AmbiStyle(_) | Cmd::SetScreen(_)
+        )
+    }
+
+    /// Returns true if `self` supersedes an already-queued command `other`.
+    fn supersedes(&self, other: &Cmd) -> bool {
+        matches!(
+            (self, other),
+            (Cmd::SetVolume(_), Cmd::SetVolume(_))
+                | (Cmd::AmbiStyle(_), Cmd::AmbiStyle(_))
+                | (Cmd::SetScreen(_), Cmd::SetScreen(_))
+                | (Cmd::LoadVolume, Cmd::LoadVolume)
+                | (Cmd::LoadAmbiStyle, Cmd::LoadAmbiStyle)
+                | (Cmd::LoadScreenState, Cmd::LoadScreenState)
+        )
+    }
+}
+
+struct CmdQueueState {
+    items: VecDeque<QueuedCmd>,
+    cap: usize,
+    suspended: bool,
+    closed: bool,
+}
+
+impl CmdQueueState {
+    fn new(cap: usize) -> Self {
+        Self {
+            items: VecDeque::with_capacity(cap),
+            cap,
+            suspended: false,
+            closed: false,
+        }
+    }
+
+    /// Enqueues `cmd` with coalescing and bounded capacity.
+    /// Returns `Ok(added_new)` (`false` when coalesced in place), or `Err(())` when saturated.
+    fn push(&mut self, cmd: Cmd, now: Instant) -> Result<bool, ()> {
+        if self.closed {
+            return Err(());
+        }
+        if let Some(slot) = self.items.iter_mut().rev().find(|q| cmd.supersedes(&q.cmd)) {
+            slot.cmd = cmd;
+            slot.enqueued_at = now;
+            return Ok(false);
+        }
+        if self.items.len() >= self.cap {
+            return Err(());
+        }
+        self.items.push_back(QueuedCmd {
+            cmd,
+            enqueued_at: now,
+        });
+        Ok(true)
+    }
+
+    /// Pops the next non-stale command, discarding expired interactive commands.
+    /// Returns `(Option<Cmd>, dropped_stale_count)`.
+    fn pop_fresh(&mut self, now: Instant) -> (Option<Cmd>, usize) {
+        let mut stale = 0;
+        while let Some(q) = self.items.pop_front() {
+            if q.cmd.is_interactive()
+                && now.saturating_duration_since(q.enqueued_at) > STALE_INTERACTIVE_CMD
+            {
+                stale += 1;
+                continue;
+            }
+            return (Some(q.cmd), stale);
+        }
+        (None, stale)
+    }
+
+    fn drain_all(&mut self) -> usize {
+        let n = self.items.len();
+        self.items.clear();
+        n
+    }
+}
+
+struct CmdQueue {
+    state: Mutex<CmdQueueState>,
+    cvar: Condvar,
+}
+
 pub struct Tv {
-    tx: mpsc::Sender<Cmd>,
+    queue: Arc<CmdQueue>,
     pub shared: Arc<Mutex<Shared>>,
     pending: Arc<AtomicUsize>,
+}
+
+impl Drop for Tv {
+    fn drop(&mut self) {
+        let mut q = lock(&self.queue.state);
+        q.closed = true;
+        q.items.clear();
+        self.queue.cvar.notify_all();
+    }
 }
 
 impl Tv {
     /// One worker thread owns the connection: the TV chokes on parallel
     /// requests, and the UI thread must never block on the network.
     pub fn spawn(cfg: Config, ctx: egui::Context) -> Self {
-        let (tx, rx) = mpsc::channel::<Cmd>();
+        let queue = Arc::new(CmdQueue {
+            state: Mutex::new(CmdQueueState::new(MAX_PENDING_CMDS)),
+            cvar: Condvar::new(),
+        });
         let shared = Arc::new(Mutex::new(Shared::default()));
         let sh = shared.clone();
         let pending = Arc::new(AtomicUsize::new(0));
         let pend = pending.clone();
+        let q_worker = queue.clone();
         thread::spawn(move || {
             let mut cfg = cfg;
             let mut api = match Api::new(&cfg.host, cfg.port, cfg.secure, &cfg.user, &cfg.password)
@@ -1043,21 +1271,38 @@ impl Tv {
             }
             let mut icons: VecDeque<String> = VecDeque::new();
             loop {
-                // Commands always win; icons are fetched only while the queue is empty
-                let cmd = match rx.try_recv() {
-                    Ok(c) => c,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                    Err(mpsc::TryRecvError::Empty) => match icons.pop_front() {
-                        Some(id) => {
-                            fetch_icon(&mut api, &cfg.host, &ctx, &sh, &id);
+                // Wait while suspended (app backgrounded) or completely idle.
+                let next_cmd = {
+                    let mut q = lock(&q_worker.state);
+                    loop {
+                        if q.closed {
+                            return;
+                        }
+                        if q.suspended {
+                            q = q_worker.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                             continue;
                         }
-                        None => match rx.recv() {
-                            Ok(c) => c,
-                            Err(_) => break,
-                        },
-                    },
+                        let (cmd, stale) = q.pop_fresh(Instant::now());
+                        if stale > 0 {
+                            pend.fetch_sub(stale, Ordering::SeqCst);
+                        }
+                        if let Some(c) = cmd {
+                            break Some(c);
+                        }
+                        if !icons.is_empty() {
+                            break None;
+                        }
+                        q = q_worker.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
                 };
+
+                let Some(cmd) = next_cmd else {
+                    if let Some(id) = icons.pop_front() {
+                        fetch_icon(&mut api, &cfg.host, &ctx, &sh, &id);
+                    }
+                    continue;
+                };
+
                 let outcome = handle(&mut api, &cfg, cmd, &sh, &ctx, &mut icons);
                 {
                     let mut s = lock(&sh);
@@ -1074,24 +1319,56 @@ impl Tv {
                     // Only drain queued commands when the TV is genuinely unreachable/auth-broken,
                     // NOT on local errors (like missing MAC) or single-feature failures (like Ambilight).
                     icons.clear();
-                    while rx.try_recv().is_ok() {
-                        pend.fetch_sub(1, Ordering::SeqCst);
+                    let dropped = lock(&q_worker.state).drain_all();
+                    if dropped > 0 {
+                        pend.fetch_sub(dropped, Ordering::SeqCst);
                     }
                 }
                 ctx.request_repaint();
             }
         });
         Self {
-            tx,
+            queue,
             shared,
             pending,
         }
     }
 
     pub fn send(&self, cmd: Cmd) {
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        if self.tx.send(cmd).is_err() {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
+        let mut q = lock(&self.queue.state);
+        match q.push(cmd, Instant::now()) {
+            Ok(true) => {
+                self.pending.fetch_add(1, Ordering::SeqCst);
+                self.queue.cvar.notify_one();
+            }
+            Ok(false) => {
+                // Coalesced into an existing queued command; wake worker if idle.
+                self.queue.cvar.notify_one();
+            }
+            Err(()) => {
+                // Queue saturated: drop gracefully without blocking UI or crashing.
+                let mut s = lock(&self.shared);
+                s.status = "TV busy — command dropped".into();
+                s.status_ok = false;
+            }
+        }
+    }
+
+    /// Suspends or resumes the background worker when the app enters/exits the background.
+    pub fn set_suspended(&self, suspended: bool) {
+        let mut q = lock(&self.queue.state);
+        if q.suspended == suspended {
+            return;
+        }
+        q.suspended = suspended;
+        if suspended {
+            // Drop any stale queued interactive commands while backgrounded.
+            let dropped = q.drain_all();
+            if dropped > 0 {
+                self.pending.fetch_sub(dropped, Ordering::SeqCst);
+            }
+        } else {
+            self.queue.cvar.notify_all();
         }
     }
 
@@ -1190,6 +1467,97 @@ mod tests {
         let custom = resolve_quick_apps(&apps, Some(&saved), 3);
         let custom_labels: Vec<_> = custom.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(custom_labels, vec!["Plex", "VLC"]);
+    }
+
+    #[test]
+    fn read_bounded_enforces_limit_and_accepts_valid() {
+        let ok = read_bounded(&b"hello"[..], 5).unwrap();
+        assert_eq!(ok, b"hello");
+        let err = read_bounded(&b"hello!"[..], 5);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn decode_bounded_image_rejects_malformed_and_oversized_before_alloc() {
+        // Malformed / garbage payload must return Err without panicking
+        assert!(decode_bounded_image(b"not an image at all", 1024, 1024, 1024 * 1024).is_err());
+
+        // Minimal PNG header declaring 10000x10000 (would be ~400 MB RGBA if allocated).
+        // ImageReader::limits must reject it from IHDR before allocating pixel buffers.
+        let mut big_png = Vec::new();
+        big_png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        big_png.extend_from_slice(&(13u32).to_be_bytes());
+        big_png.extend_from_slice(&ihdr);
+        big_png.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_bounded_image(&big_png, 2048, 2048, 16 * 1024 * 1024).is_err());
+
+        // Valid tiny 1x1 PNG must succeed
+        let mut valid_png = Vec::new();
+        let tiny = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        tiny.write_to(&mut Cursor::new(&mut valid_png), image::ImageFormat::Png)
+            .unwrap();
+        let decoded = decode_bounded_image(&valid_png, 192, 192, 1024 * 1024).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
+    }
+
+    #[test]
+    fn prune_icon_cache_evicts_oldest_when_over_budget() {
+        let dir = std::env::temp_dir().join(format!("remotex-cache-test-{}", std::process::id()));
+        let host_dir = dir.join("192_0_2_10");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let f1 = host_dir.join("oldest.bin");
+        let f2 = host_dir.join("middle.bin");
+        let f3 = host_dir.join("newest.bin");
+        std::fs::write(&f1, vec![1u8; 400]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(&f2, vec![2u8; 400]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(&f3, vec![3u8; 400]).unwrap();
+
+        // Total = 1200 bytes, cap = 900 -> trims to <= 675 bytes (evicts oldest + middle, keeps newest)
+        prune_icon_cache(&dir, 900);
+        assert!(!f1.exists(), "oldest file should be evicted");
+        assert!(f3.exists(), "newest file should be retained");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_queue_coalesces_saturates_expires_stale_and_recovers() {
+        let t0 = Instant::now();
+        let mut q = CmdQueueState::new(3);
+
+        // Coalescing: repeated SetVolume overwrites in place instead of growing queue
+        assert_eq!(q.push(Cmd::SetVolume(10), t0), Ok(true));
+        assert_eq!(q.push(Cmd::SetVolume(15), t0), Ok(false));
+        assert_eq!(q.push(Cmd::SetVolume(20), t0), Ok(false));
+        assert_eq!(q.items.len(), 1);
+
+        // Fill remaining capacity and verify explicit saturation
+        assert_eq!(q.push(Cmd::Key("CursorUp".into()), t0), Ok(true));
+        assert_eq!(q.push(Cmd::Wake, t0), Ok(true));
+        assert_eq!(q.push(Cmd::Key("CursorDown".into()), t0), Err(()));
+
+        // Stale expiry: after >2.5s, interactive SetVolume & Key expire, Wake remains
+        let later = t0 + STALE_INTERACTIVE_CMD + Duration::from_millis(100);
+        let (cmd, stale) = q.pop_fresh(later);
+        assert_eq!(stale, 2);
+        assert!(matches!(cmd, Some(Cmd::Wake)));
+
+        // Recovery after disconnect drain
+        assert_eq!(q.push(Cmd::Key("Home".into()), later), Ok(true));
+        assert_eq!(q.drain_all(), 1);
+        assert_eq!(q.push(Cmd::Key("Back".into()), later), Ok(true));
+        let (fresh, stale2) = q.pop_fresh(later);
+        assert_eq!(stale2, 0);
+        assert!(matches!(fresh, Some(Cmd::Key(k)) if k == "Back"));
     }
 
     /// Live test against the real TV: `cargo test -- --ignored --nocapture`

@@ -451,6 +451,7 @@ struct RemoteState {
     tab: RemoteTab,
     prev_tab: RemoteTab,
     apps_page: usize,
+    apps_swipe: Option<egui::Pos2>,
     /// User-chosen Top 3 Quick Apps (`None` = not customized yet, use sensible defaults)
     favorites: Option<Favorites>,
     settings_view: SettingsView,
@@ -677,8 +678,76 @@ fn main_tab(ui: &mut Ui, k: &mut Keys, apps: &[App]) {
     });
 }
 
-/// All apps the TV reports, paged instead of scrolled.
-fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
+/// Classifies a pointer gesture: `+1` = swipe left (next page), `-1` = swipe right (prev page), `0` = none.
+fn classify_horizontal_swipe(start: egui::Pos2, end: egui::Pos2) -> i32 {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    if dx.abs() >= 48.0 && dx.abs() > dy.abs() * 1.25 {
+        if dx < 0.0 {
+            1
+        } else {
+            -1
+        }
+    } else {
+        0
+    }
+}
+
+/// Compact reload button with vector refresh icon for the Apps header.
+fn apps_reload_button(ui: &mut Ui, pal: Pal, enabled: bool) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(94.0, 32.0), sense);
+    let p = ui.painter_at(rect);
+    let fill = if !enabled {
+        pal.disabled_fill
+    } else if resp.is_pointer_button_down_on() {
+        lighten(pal.btn, 36)
+    } else if resp.hovered() {
+        lighten(pal.btn, 14)
+    } else {
+        settings_surface(pal)
+    };
+    p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), fill);
+    let fg = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(115)
+    };
+    paint_settings_icon(
+        &p,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            vec2(15.0, 15.0),
+        ),
+        SettingsIcon::Refresh,
+        if enabled { lighten(pal.accent, 35) } else { fg },
+    );
+    let g = layout_fit(&p, "Reload", 13.0, 10.5, rect.width() - 36.0, fg);
+    p.galley(
+        egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+    if enabled && resp.clicked() {
+        crate::haptic_tap();
+        return true;
+    }
+    false
+}
+
+/// All apps the TV reports, paged with Prev/Next buttons and horizontal swipe navigation.
+fn apps_tab(
+    ui: &mut Ui,
+    pal: Pal,
+    tv: &Tv,
+    apps: &[App],
+    page: &mut usize,
+    swipe_start: &mut Option<egui::Pos2>,
+) {
     let supported = lock(&tv.shared).apps_supported;
     if !supported || apps.is_empty() {
         ui.add_space(16.0);
@@ -722,10 +791,36 @@ fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
                     );
                     ui.add_space(2.0);
                     ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+                    if supported {
+                        ui.add_space(10.0);
+                        if apps_reload_button(ui, pal, true) {
+                            tv.send(Cmd::LoadApps {
+                                refresh_icons: true,
+                            });
+                        }
+                    }
                 });
             });
         return;
     }
+
+    // Compact header with Reload apps action
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Apps ({})", apps.len()))
+                .size(14.5)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if apps_reload_button(ui, pal, true) {
+                tv.send(Cmd::LoadApps {
+                    refresh_icons: true,
+                });
+            }
+        });
+    });
+
     let gap = ui.spacing().item_spacing.y;
     let pager_h = 48.0;
     let cols = 3;
@@ -746,13 +841,32 @@ fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
     *page = (*page).min(pages - 1);
     let tile_h = ((grid_h - gap * (rows as f32 - 1.0)) / rows as f32).max(60.0);
 
+    // Track horizontal swipe gestures across the apps grid without blocking taps
+    let grid_top = ui.cursor().min;
+    let grid_rect = egui::Rect::from_min_size(grid_top, vec2(ui.available_width(), grid_h));
+    let (pressed, released, interact_pos) = ui.ctx().input(|i| {
+        (
+            i.pointer.any_pressed(),
+            i.pointer.any_released(),
+            i.pointer.interact_pos(),
+        )
+    });
+    if pressed {
+        *swipe_start = interact_pos.filter(|p| grid_rect.contains(*p));
+    }
+    let drag_dist = match (*swipe_start, interact_pos) {
+        (Some(start), Some(cur)) => cur.distance(start),
+        _ => 0.0,
+    };
+    let swiping = drag_dist >= 18.0;
+
     let chunk: Vec<_> = apps.iter().skip(*page * per_page).take(per_page).collect();
     for r in 0..rows {
         ui.columns(cols, |c| {
             for (i, col) in c.iter_mut().enumerate() {
                 match chunk.get(r * cols + i) {
                     Some(a) => {
-                        if app_tile(col, pal, a, tile_h).clicked() {
+                        if app_tile(col, pal, a, tile_h).clicked() && !swiping {
                             tv.send(Cmd::Launch(a.intent.clone()));
                         }
                     }
@@ -763,6 +877,23 @@ fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
             }
         });
     }
+
+    if released {
+        if let (Some(start), Some(end)) = (swipe_start.take(), interact_pos) {
+            match classify_horizontal_swipe(start, end) {
+                1 if *page + 1 < pages => {
+                    *page += 1;
+                    crate::haptic_tap();
+                }
+                -1 if *page > 0 => {
+                    *page -= 1;
+                    crate::haptic_tap();
+                }
+                _ => {}
+            }
+        }
+    }
+
     if need_pager {
         ui.columns(3, |c| {
             if pill_ex(&mut c[0], pal, "Prev", pal.btn, pager_h, 16.0, *page > 0).clicked() {
@@ -1102,7 +1233,6 @@ enum SettingsIcon {
     Tv,
     Power,
     Screen,
-    Broadcast,
     Sliders,
     Aspect,
     Refresh,
@@ -1185,12 +1315,6 @@ fn paint_settings_icon(p: &egui::Painter, rect: egui::Rect, icon: SettingsIcon, 
             let screen = egui::Rect::from_center_size(c, vec2(15.0, 10.5));
             p.rect_stroke(screen, CornerRadius::same(2), st, egui::StrokeKind::Inside);
             p.line_segment([c + vec2(-6.5, 5.5), c + vec2(6.5, -5.5)], st);
-        }
-        SettingsIcon::Broadcast => {
-            let box_r = egui::Rect::from_center_size(c + vec2(0.0, 2.0), vec2(14.0, 9.5));
-            p.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.line_segment([c + vec2(-3.5, -6.5), c + vec2(0.0, -2.5)], st);
-            p.line_segment([c + vec2(3.5, -6.5), c + vec2(0.0, -2.5)], st);
         }
         SettingsIcon::Sliders => {
             p.line_segment([c + vec2(-7.0, -3.5), c + vec2(7.0, -3.5)], st);
@@ -2040,21 +2164,6 @@ fn settings_tab(
                 if settings_row(
                     ui,
                     pal,
-                    SettingsIcon::Broadcast,
-                    "Watch TV",
-                    None,
-                    RowTrailing::Chevron,
-                    true,
-                )
-                .clicked()
-                {
-                    s.tv.send(Cmd::Key("WatchTV".into()));
-                }
-
-                settings_divider(ui);
-                if settings_row(
-                    ui,
-                    pal,
                     SettingsIcon::Sliders,
                     "TV settings",
                     None,
@@ -2079,25 +2188,6 @@ fn settings_tab(
                 .clicked()
                 {
                     s.tv.send(Cmd::Key("Viewmode".into()));
-                }
-
-                if apps_supported {
-                    settings_divider(ui);
-                    if settings_row(
-                        ui,
-                        pal,
-                        SettingsIcon::Refresh,
-                        "Reload apps",
-                        Some("Refresh TV app list and icons"),
-                        RowTrailing::Chevron,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        s.tv.send(Cmd::LoadApps {
-                            refresh_icons: true,
-                        });
-                    }
                 }
             });
 
@@ -2237,7 +2327,14 @@ fn remote_ui(ctx: &egui::Context, pal: Pal, s: &mut RemoteState, tc: &mut ThemeC
                     };
                     main_tab(ui, &mut k, &s.favs_cache);
                 }
-                RemoteTab::Apps => apps_tab(ui, pal, &s.tv, &s.apps_cache, &mut s.apps_page),
+                RemoteTab::Apps => apps_tab(
+                    ui,
+                    pal,
+                    &s.tv,
+                    &s.apps_cache,
+                    &mut s.apps_page,
+                    &mut s.apps_swipe,
+                ),
                 RemoteTab::Media => media_tab(ui, pal, s),
                 RemoteTab::Settings => settings_tab(ui, pal, s, tc, &mut go_setup),
             }
@@ -2826,6 +2923,7 @@ pub struct RemoteApp {
     theme: Theme,
     bg_tex: Option<(egui::TextureHandle, [f32; 2])>,
     bg_mtime: Option<SystemTime>,
+    bg_evicted: bool,
     watch_bg_until: Option<Instant>,
     last_bg_check: Instant,
     last_frame: Instant,
@@ -2844,6 +2942,7 @@ fn remote_screen(cfg: Config, ctx: &egui::Context) -> Screen {
         tab: RemoteTab::Main,
         prev_tab: RemoteTab::Main,
         apps_page: 0,
+        apps_swipe: None,
         favorites: Favorites::load(),
         settings_view: SettingsView::Main,
         favs_page: 0,
@@ -2886,6 +2985,7 @@ impl RemoteApp {
             theme,
             bg_tex,
             bg_mtime,
+            bg_evicted: false,
             watch_bg_until: None,
             last_bg_check: Instant::now(),
             last_frame: Instant::now(),
@@ -2895,6 +2995,7 @@ impl RemoteApp {
     fn reload_background(&mut self, ctx: &egui::Context) {
         self.bg_mtime = theme::background_mtime();
         self.bg_tex = theme::load_background_texture(ctx);
+        self.bg_evicted = false;
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -2943,6 +3044,28 @@ impl eframe::App for RemoteApp {
         self.last_frame = Instant::now();
 
         self.handle_dropped_files(ctx);
+
+        // Event-driven Android lifecycle & memory-pressure handling (no polling loops)
+        crate::android_refresh_insets_if_dirty();
+        let paused = crate::android_is_paused();
+        if let Screen::Remote(s) = &self.screen {
+            s.tv.set_suspended(paused);
+        }
+        if crate::android_consume_memory_trim() && self.bg_tex.is_some() {
+            self.bg_tex = None;
+            self.bg_evicted = true;
+        } else if !paused && self.bg_evicted {
+            self.reload_background(ctx);
+        }
+        if paused {
+            self.watch_bg_until = None;
+        }
+        if crate::android_consume_photo_picker_done() {
+            if theme::background_mtime() != self.bg_mtime {
+                self.reload_background(ctx);
+            }
+            self.watch_bg_until = None;
+        }
 
         // Poll background.jpg mtime briefly after launching native Android/Linux photo picker
         if let Some(until) = self.watch_bg_until {
@@ -2995,5 +3118,23 @@ impl eframe::App for RemoteApp {
         if let Some(n) = next {
             self.screen = n;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_horizontal_swipe_handles_left_right_and_vertical() {
+        let p0 = egui::pos2(200.0, 300.0);
+        // Swipe left -> next page (+1)
+        assert_eq!(classify_horizontal_swipe(p0, egui::pos2(120.0, 310.0)), 1);
+        // Swipe right -> prev page (-1)
+        assert_eq!(classify_horizontal_swipe(p0, egui::pos2(280.0, 290.0)), -1);
+        // Short tap/jitter -> no swipe (0)
+        assert_eq!(classify_horizontal_swipe(p0, egui::pos2(170.0, 300.0)), 0);
+        // Mostly vertical drag -> no swipe (0)
+        assert_eq!(classify_horizontal_swipe(p0, egui::pos2(140.0, 380.0)), 0);
     }
 }
