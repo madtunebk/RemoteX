@@ -2108,13 +2108,6 @@ fn settings_tab(
                 }
 
                 settings_divider(ui);
-                Frame::new()
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        volume_slider(ui, pal, &s.tv, &mut s.vol_drag, &mut s.vol_sent);
-                    });
-
-                settings_divider(ui);
                 if settings_row(
                     ui,
                     pal,
