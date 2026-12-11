@@ -10,18 +10,89 @@ import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class TvRemoteActivity extends NativeActivity {
     private static final String TAG = "RemoteX";
     private static final int REQ_PICK_IMAGE = 1001;
     private static final int MAX_DIM = 1024;
+
+    private final AtomicBoolean canGoBack = new AtomicBoolean(false);
+    private final AtomicBoolean backPending = new AtomicBoolean(false);
+    private OnBackInvokedCallback backCallback;
+    private boolean backCallbackRegistered = false;
+
+    /** Called from Rust via JNI when UI has an internal screen/tab to navigate back from. */
+    public void setCanGoBack(final boolean enabled) {
+        canGoBack.set(enabled);
+        if (Build.VERSION.SDK_INT >= 33) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (backCallback == null) {
+                        backCallback = new OnBackInvokedCallback() {
+                            @Override
+                            public void onBackInvoked() {
+                                backPending.set(true);
+                            }
+                        };
+                    }
+                    OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
+                    if (enabled && !backCallbackRegistered) {
+                        disp.registerOnBackInvokedCallback(
+                                OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+                        backCallbackRegistered = true;
+                    } else if (!enabled && backCallbackRegistered) {
+                        disp.unregisterOnBackInvokedCallback(backCallback);
+                        backCallbackRegistered = false;
+                    }
+                }
+            });
+        }
+    }
+
+    /** Called from Rust via JNI to consume a pending Android Back gesture/button press. */
+    public boolean consumeBackPress() {
+        return backPending.getAndSet(false);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (canGoBack.get()) {
+            backPending.set(true);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    /** Called from Rust via JNI for subtle tactile feedback on button taps (no VIBRATE permission). */
+    public void hapticTap() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Window w = getWindow();
+                    if (w == null) return;
+                    View decor = w.getDecorView();
+                    if (decor != null) {
+                        decor.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
 
     /**
      * Called from Rust via JNI to query real system-bar + display-cutout insets in dp.

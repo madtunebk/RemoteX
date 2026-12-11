@@ -105,7 +105,7 @@ fn text_on(fill: Color32) -> Color32 {
 }
 
 fn back_pressed(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    ctx.input(|i| i.key_pressed(egui::Key::Escape)) || crate::android_consume_back()
 }
 
 /// Lays out single-line text scaled to fit `max_w` in at most two shaping passes.
@@ -196,6 +196,9 @@ fn pill_ex(
             let pos = rect.center() - galley.size() / 2.0;
             p.galley(egui::pos2(snap(pos.x), snap(pos.y)), galley, text);
         }
+    }
+    if enabled && resp.clicked() {
+        crate::haptic_tap();
     }
     resp
 }
@@ -303,6 +306,9 @@ fn app_tile_ex(ui: &mut Ui, pal: Pal, app: &App, h: f32, badge: Option<&str>) ->
             g,
             text_on(pal.accent),
         );
+    }
+    if resp.clicked() {
+        crate::haptic_tap();
     }
     resp
 }
@@ -1242,6 +1248,20 @@ fn settings_tab(
             *go_setup = true;
         }
     });
+    ui.columns(2, |c| {
+        let (hap_lbl, hap_col) = if tc.theme.haptics {
+            ("Haptics: On", pal.accent)
+        } else {
+            ("Haptics: Off", pal.btn)
+        };
+        if pill_ex(&mut c[0], pal, hap_lbl, hap_col, h, 14.5, true).clicked() {
+            tc.theme.haptics = !tc.theme.haptics;
+            crate::set_haptics_enabled(tc.theme.haptics);
+            let _ = tc.theme.save();
+        }
+        let ver = format!("RemoteX v{}", env!("CARGO_PKG_VERSION"));
+        pill_ex(&mut c[1], pal, &ver, pal.btn, h, 13.5, false);
+    });
 
     let proto = if s.cfg.secure { "HTTPS" } else { "HTTP" };
     let mac_note = if s.cfg.mac.is_empty() {
@@ -1256,6 +1276,13 @@ fn settings_tab(
         ))
         .size(12.5)
         .color(Color32::from_gray(160)),
+    );
+    ui.label(
+        RichText::new(
+            "Local LAN only · Zero data collected · Unofficial Philips JointSpace v6 remote",
+        )
+        .size(11.0)
+        .color(Color32::from_gray(125)),
     );
 }
 
@@ -1946,6 +1973,7 @@ fn apply_style(ctx: &egui::Context, bg: Color32) {
 impl RemoteApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let theme = Theme::load();
+        crate::set_haptics_enabled(theme.haptics);
         apply_style(&cc.egui_ctx, theme.bg_color());
         let bg_mtime = theme::background_mtime();
         let bg_tex = theme::load_background_texture(&cc.egui_ctx);
@@ -2031,6 +2059,12 @@ impl eframe::App for RemoteApp {
                 }
             }
         }
+
+        let can_go_back = match &self.screen {
+            Screen::Setup(s) => s.prev_cfg.is_some() || !matches!(s.step, Step::Pick),
+            Screen::Remote(s) => s.tab != RemoteTab::Main || s.settings_view != SettingsView::Main,
+        };
+        crate::android_set_can_go_back(can_go_back);
 
         let pal = Pal::from_theme(&self.theme, self.bg_tex.is_some());
         self.paint_background(ctx);

@@ -79,6 +79,9 @@ fn default_btn_opacity() -> f32 {
 fn default_bg_dim() -> f32 {
     0.42
 }
+fn default_haptics() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -94,6 +97,9 @@ pub struct Theme {
     /// Darkening overlay on top of the background image (0.0..=0.85) for legibility.
     #[serde(default = "default_bg_dim")]
     pub bg_dim: f32,
+    /// Subtle tactile vibration on button taps (Android).
+    #[serde(default = "default_haptics")]
+    pub haptics: bool,
 }
 
 impl Default for Theme {
@@ -104,6 +110,7 @@ impl Default for Theme {
             accent: default_accent(),
             btn_opacity: default_btn_opacity(),
             bg_dim: default_bg_dim(),
+            haptics: default_haptics(),
         }
     }
 }

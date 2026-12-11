@@ -30,7 +30,8 @@ Prerequisites:
 
 ```bash
 cd client
-bash build_android.sh
+bash build_android.sh          # builds client/remotex.apk
+bash build_android.sh --aab    # also builds Play Store client/dist/remotex.aab (requires bundletool.jar)
 sh install.sh
 ```
 

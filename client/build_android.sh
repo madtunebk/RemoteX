@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build the TV Remote APK. Run from the client crate directory:
-#   cd client && bash build_android.sh [--clean]
+# Build the RemoteX APK (or Play Store AAB with --aab). Run from client/:
+#   cd client && bash build_android.sh [--clean] [--aab]
 #
 # Pipeline (no Gradle): cargo-ndk -> libtvremote.so,
 # javac + d8 -> classes.dex (tiny NativeActivity photo-picker subclass),
@@ -66,9 +66,13 @@ DIST="$SCRIPT_DIR/dist"
 KEYSTORE="$SCRIPT_DIR/remotex.keystore"
 
 CLEAN=0
-for arg in "$@"; do [[ "$arg" == "--clean" ]] && CLEAN=1; done
+BUILD_AAB=0
+for arg in "$@"; do
+    [[ "$arg" == "--clean" ]] && CLEAN=1
+    [[ "$arg" == "--aab" ]] && BUILD_AAB=1
+done
 [[ "$CLEAN" == "1" ]] && rm -rf "$BUILD_DIR"
-rm -rf "$BUILD_DIR/stage" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
+rm -rf "$BUILD_DIR/stage" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk" "$BUILD_DIR/proto.apk" "$BUILD_DIR/base.zip"
 mkdir -p "$BUILD_DIR/stage/lib" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$DIST"
 
 # 1. Rust -> .so (align ELF load segments to 16 KB for Android 15+ devices)
@@ -137,8 +141,43 @@ echo "[6/6] Signing..."
 "$APKSIGNER" verify "$DIST/remotex.apk"
 cp "$DIST/remotex.apk" "$SCRIPT_DIR/remotex.apk"
 
+if [ "$BUILD_AAB" == "1" ]; then
+    BUNDLETOOL_JAR="${BUNDLETOOL_JAR:-$HOME/android-sdk/bundletool.jar}"
+    [ -f "$BUNDLETOOL_JAR" ] || { echo "Missing bundletool.jar (set BUNDLETOOL_JAR or place at $HOME/android-sdk/bundletool.jar)"; exit 1; }
+    command -v jarsigner >/dev/null 2>&1 || { echo "Missing jarsigner on PATH"; exit 1; }
+
+    echo "[7/7] Building signed Google Play App Bundle (.aab)..."
+    "$AAPT2" link --proto-format -o "$BUILD_DIR/proto.apk" \
+        -I "$ANDROID_JAR" \
+        "$BUILD_DIR/res.zip" \
+        --manifest "$SCRIPT_DIR/android/AndroidManifest.xml" \
+        --min-sdk-version 23 --target-sdk-version 35 \
+        --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
+
+    python3 - "$BUILD_DIR/proto.apk" "$BUILD_DIR/stage" "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/base.zip" << 'PY'
+import os, sys, zipfile
+proto_apk, stage, dex, out_zip = sys.argv[1:5]
+with zipfile.ZipFile(proto_apk, "r") as src, zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+    for info in src.infolist():
+        data = src.read(info.filename)
+        name = "manifest/AndroidManifest.xml" if info.filename == "AndroidManifest.xml" else info.filename
+        dst.writestr(name, data)
+    dst.write(dex, "dex/classes.dex")
+    for root, _, files in os.walk(os.path.join(stage, "lib")):
+        for f in sorted(files):
+            path = os.path.join(root, f)
+            dst.write(path, os.path.relpath(path, stage))
+PY
+    rm -f "$DIST/remotex.aab"
+    java -jar "$BUNDLETOOL_JAR" build-bundle --modules="$BUILD_DIR/base.zip" --output="$DIST/remotex.aab"
+    jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
+        -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" \
+        "$DIST/remotex.aab" tvremote
+fi
+
 echo ""
 echo "============================================"
 echo " Build complete!  ->  $DIST/remotex.apk"
 echo " Copied to:       ->  $SCRIPT_DIR/remotex.apk"
+[ "$BUILD_AAB" == "1" ] && echo " Play Bundle:     ->  $DIST/remotex.aab"
 echo "============================================"
