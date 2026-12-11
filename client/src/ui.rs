@@ -80,6 +80,14 @@ impl Pal {
     }
 }
 
+// ───────────────────── Centralized Design Tokens ─────────────────────
+const RADIUS_CARD: u8 = 16;
+const RADIUS_CONTROL: u8 = 12;
+const RADIUS_NAV: u8 = 18;
+const TEXT_SECONDARY: Color32 = Color32::from_gray(175);
+const TEXT_MUTED: Color32 = Color32::from_gray(155);
+const TEXT_ERROR: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -156,7 +164,7 @@ fn pill_ex(
     let ppp = ui.ctx().pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(12), f);
+    p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), f);
     match label {
         "⏶" | "⏷" | "⏴" | "⏵" => {
             let c = rect.center();
@@ -379,23 +387,36 @@ fn status_line(ui: &mut Ui, pal: Pal, tv: &Tv) {
         (s.connected, s.status.clone(), s.status_ok)
     };
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
         let (col, text) = match connected {
             Some(true) => (pal.green, "Connected"),
             Some(false) => (pal.red, "Disconnected"),
-            None => (Color32::from_gray(130), "Connecting…"),
+            None => (pal.yellow, "Connecting..."),
         };
-        ui.painter().circle_filled(rect.center(), 6.0, col);
-        ui.label(RichText::new(text).strong().color(Color32::WHITE));
+        let [r, g, b, _] = col.to_srgba_unmultiplied();
+        ui.painter().circle_filled(
+            rect.center(),
+            6.5,
+            Color32::from_rgba_unmultiplied(r, g, b, 42),
+        );
+        ui.painter().circle_filled(rect.center(), 4.0, col);
+        ui.label(
+            RichText::new(text)
+                .size(14.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
         if !status.is_empty() {
             let msg_col = if status_ok {
-                Color32::from_gray(180)
+                TEXT_SECONDARY
             } else {
-                Color32::from_rgb(0xF8, 0x71, 0x71)
+                TEXT_ERROR
             };
-            ui.add(egui::Label::new(RichText::new(status).size(13.5).color(msg_col)).truncate());
+            ui.add(egui::Label::new(RichText::new(status).size(12.5).color(msg_col)).truncate());
         }
     });
+    ui.add_space(2.0);
 }
 
 // ───────────────────────────── Remote ─────────────────────────────
@@ -472,32 +493,118 @@ impl RemoteState {
     }
 }
 
+fn paint_tab_icon(p: &egui::Painter, c: egui::Pos2, tab: RemoteTab, col: Color32) {
+    let st = egui::Stroke::new(1.6_f32, col);
+    match tab {
+        RemoteTab::Main => {
+            let body = egui::Rect::from_center_size(c, vec2(11.0, 16.5));
+            p.rect_stroke(body, CornerRadius::same(3), st, egui::StrokeKind::Inside);
+            p.circle_filled(c + vec2(0.0, -3.5), 1.7, col);
+            p.line_segment([c + vec2(-2.2, 2.5), c + vec2(2.2, 2.5)], st);
+            p.line_segment([c + vec2(0.0, 0.3), c + vec2(0.0, 4.7)], st);
+        }
+        RemoteTab::Apps => {
+            for (dx, dy) in [(-3.4, -3.4), (3.4, -3.4), (-3.4, 3.4), (3.4, 3.4)] {
+                let sq = egui::Rect::from_center_size(c + vec2(dx, dy), vec2(5.0, 5.0));
+                p.rect_stroke(sq, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            }
+        }
+        RemoteTab::Media => {
+            p.circle_stroke(c, 7.2, st);
+            let tri = vec![
+                c + vec2(-2.0, -3.4),
+                c + vec2(3.6, 0.0),
+                c + vec2(-2.0, 3.4),
+            ];
+            p.add(egui::Shape::convex_polygon(tri, col, egui::Stroke::NONE));
+        }
+        RemoteTab::Settings => {
+            p.line_segment([c + vec2(-6.8, -3.5), c + vec2(6.8, -3.5)], st);
+            p.circle_filled(c + vec2(-2.2, -3.5), 2.1, col);
+            p.line_segment([c + vec2(-6.8, 3.5), c + vec2(6.8, 3.5)], st);
+            p.circle_filled(c + vec2(2.4, 3.5), 2.1, col);
+        }
+    }
+}
+
 fn tab_bar(ctx: &egui::Context, pal: Pal, tab: &mut RemoteTab) {
     egui::TopBottomPanel::bottom("tabs")
         .frame(Frame::new().fill(pal.panel_fill).inner_margin(Margin {
             left: 14,
             right: 14,
-            top: 8,
+            top: 6,
             bottom: safe_insets().1,
         }))
         .show_separator_line(false)
         .show(ctx, |ui| {
-            ui.columns(4, |c| {
-                for (i, (t, label)) in [
-                    (RemoteTab::Main, "Remote"),
-                    (RemoteTab::Apps, "Apps"),
-                    (RemoteTab::Media, "Media"),
-                    (RemoteTab::Settings, "Settings"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let fill = if *tab == t { pal.accent } else { pal.btn };
-                    if pill_ex(&mut c[i], pal, label, fill, 46.0, 15.0, true).clicked() {
-                        *tab = t;
-                    }
-                }
-            });
+            Frame::new()
+                .fill(settings_surface(pal))
+                .corner_radius(CornerRadius::same(RADIUS_NAV))
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let ppp = ui.ctx().pixels_per_point();
+                    let snap = |v: f32| (v * ppp).round() / ppp;
+
+                    ui.columns(4, |c| {
+                        for (i, (t, label)) in [
+                            (RemoteTab::Main, "Remote"),
+                            (RemoteTab::Apps, "Apps"),
+                            (RemoteTab::Media, "Media"),
+                            (RemoteTab::Settings, "Settings"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let active = *tab == t;
+                            let (rect, resp) = c[i].allocate_exact_size(
+                                vec2(c[i].available_width(), 46.0),
+                                Sense::click(),
+                            );
+                            let p = c[i].painter_at(rect);
+                            if active {
+                                let [ar, ag, ab, _] = pal.accent.to_srgba_unmultiplied();
+                                p.rect_filled(
+                                    rect,
+                                    CornerRadius::same(13),
+                                    Color32::from_rgba_unmultiplied(ar, ag, ab, 46),
+                                );
+                            } else if resp.is_pointer_button_down_on() {
+                                p.rect_filled(
+                                    rect,
+                                    CornerRadius::same(13),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                );
+                            } else if resp.hovered() {
+                                p.rect_filled(
+                                    rect,
+                                    CornerRadius::same(13),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                );
+                            }
+                            let fg = if active {
+                                lighten(pal.accent, 45)
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                            paint_tab_icon(
+                                &p,
+                                egui::pos2(rect.center().x, rect.top() + 15.0),
+                                t,
+                                fg,
+                            );
+                            let g = layout_fit(&p, label, 11.5, 9.5, rect.width() - 6.0, fg);
+                            let tx = rect.center().x - g.size().x / 2.0;
+                            let ty = rect.bottom() - g.size().y - 4.0;
+                            p.galley(egui::pos2(snap(tx), snap(ty)), g, fg);
+                            if resp.clicked() {
+                                crate::haptic_tap();
+                                *tab = t;
+                            }
+                        }
+                    });
+                });
         });
 }
 
@@ -573,12 +680,50 @@ fn main_tab(ui: &mut Ui, k: &mut Keys, apps: &[App]) {
 /// All apps the TV reports, paged instead of scrolled.
 fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
     let supported = lock(&tv.shared).apps_supported;
-    if !supported {
-        ui.label(RichText::new("App list is not supported on this TV.").weak());
-        return;
-    }
-    if apps.is_empty() {
-        ui.label(RichText::new("No apps loaded yet.").weak());
+    if !supported || apps.is_empty() {
+        ui.add_space(16.0);
+        Frame::new()
+            .fill(settings_surface(pal))
+            .corner_radius(CornerRadius::same(RADIUS_CARD))
+            .inner_margin(Margin::symmetric(20, 24))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    let [ar, ag, ab, _] = pal.accent.to_srgba_unmultiplied();
+                    ui.painter().circle_filled(
+                        icon_r.center(),
+                        22.0,
+                        Color32::from_rgba_unmultiplied(ar, ag, ab, 36),
+                    );
+                    paint_settings_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(icon_r.center(), vec2(20.0, 20.0)),
+                        SettingsIcon::Apps,
+                        lighten(pal.accent, 35),
+                    );
+                    ui.add_space(8.0);
+                    let (title, sub) = if !supported {
+                        (
+                            "Apps unavailable",
+                            "This TV model does not expose an app launcher over JointSpace.",
+                        )
+                    } else {
+                        (
+                            "Loading TV apps...",
+                            "Make sure your TV is awake on the same Wi-Fi network.",
+                        )
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(sub).size(13.0).color(TEXT_SECONDARY));
+                });
+            });
         return;
     }
     let gap = ui.spacing().item_spacing.y;
@@ -649,7 +794,7 @@ fn apps_tab(ui: &mut Ui, pal: Pal, tv: &Tv, apps: &[App], page: &mut usize) {
     }
 }
 
-/// Frosted-glass Movie/Music Media hub: Playback, Audio & Display, Ambilight, and TV/Colour keys.
+/// Cohesive Movie/Music Media hub using the same borderless section containers as Settings.
 fn media_tab(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
     let (ambi_supported, ambi_style, screen_supported, screen_on) = {
         let sh = lock(&s.tv.shared);
@@ -660,115 +805,133 @@ fn media_tab(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
             sh.screen_on,
         )
     };
-    let h = 48.0;
+    let h = 46.0;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.spacing_mut().item_spacing.y = 12.0;
 
-            // Card 1: Playback controls
-            glass_card(ui, pal, |ui| {
-                section_label(ui, "Playback");
-                let mut k = Keys {
-                    tv: &s.tv,
-                    hold: &mut s.hold,
-                    pal,
-                };
-                ui.columns(3, |c| {
-                    k.key(&mut c[0], "Rew", "Rewind", pal.btn, h, false);
-                    k.key(&mut c[1], "Play", "Play", pal.green, h, false);
-                    k.key(&mut c[2], "FF", "FastForward", pal.btn, h, false);
-                });
-                ui.columns(3, |c| {
-                    k.key(&mut c[0], "Pause", "Pause", pal.btn, h, false);
-                    k.key(&mut c[1], "Rec", "Record", pal.red, h, false);
-                    k.key(&mut c[2], "Stop", "Stop", pal.btn, h, false);
-                });
+            settings_section(ui, pal, "Playback", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        let mut k = Keys {
+                            tv: &s.tv,
+                            hold: &mut s.hold,
+                            pal,
+                        };
+                        ui.columns(3, |c| {
+                            k.key(&mut c[0], "Rew", "Rewind", pal.btn, h, false);
+                            k.key(&mut c[1], "Play", "Play", pal.green, h, false);
+                            k.key(&mut c[2], "FF", "FastForward", pal.btn, h, false);
+                        });
+                        ui.columns(3, |c| {
+                            k.key(&mut c[0], "Pause", "Pause", pal.btn, h, false);
+                            k.key(&mut c[1], "Rec", "Record", pal.red, h, false);
+                            k.key(&mut c[2], "Stop", "Stop", pal.btn, h, false);
+                        });
+                    });
             });
 
-            // Card 2: Audio & Display (Volume slider + Screen Off + Cast Screen)
-            glass_card(ui, pal, |ui| {
-                volume_slider(ui, pal, &s.tv, &mut s.vol_drag, &mut s.vol_sent);
-                ui.add_space(4.0);
-                let is_off = screen_on == Some(false);
-                let (scr_lbl, scr_col) = if is_off {
-                    ("Screen On", pal.yellow)
-                } else {
-                    ("Screen Off", pal.btn)
-                };
-                ui.columns(2, |c| {
-                    if pill_ex(
-                        &mut c[0],
+            settings_section(ui, pal, "Audio & Display", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        volume_slider(ui, pal, &s.tv, &mut s.vol_drag, &mut s.vol_sent);
+                    });
+                if screen_supported {
+                    settings_divider(ui);
+                    let is_off = screen_on == Some(false);
+                    if settings_row(
+                        ui,
                         pal,
-                        scr_lbl,
-                        scr_col,
-                        44.0,
-                        14.5,
-                        screen_supported,
+                        SettingsIcon::Screen,
+                        "Screen off",
+                        Some("Audio only with dark display"),
+                        RowTrailing::Switch(is_off),
+                        true,
                     )
                     .clicked()
                     {
                         s.tv.send(Cmd::SetScreen(is_off));
                     }
-                    #[cfg(target_os = "android")]
-                    if pill_ex(&mut c[1], pal, "Cast Screen", pal.accent, 44.0, 14.5, true)
-                        .clicked()
+                }
+                #[cfg(target_os = "android")]
+                {
+                    settings_divider(ui);
+                    if settings_row(
+                        ui,
+                        pal,
+                        SettingsIcon::Tv,
+                        "Cast screen",
+                        Some("Open Android wireless display picker"),
+                        RowTrailing::Chevron,
+                        true,
+                    )
+                    .clicked()
                     {
                         crate::open_cast_settings();
                     }
-                    #[cfg(not(target_os = "android"))]
-                    if pill_ex(&mut c[1], pal, "Watch TV", pal.btn, 44.0, 14.5, true).clicked() {
-                        s.tv.send(Cmd::Key("WatchTV".into()));
-                    }
-                });
+                }
             });
 
-            // Card 3: Ambilight (only shown if TV supports it)
             if ambi_supported {
-                glass_card(ui, pal, |ui| {
-                    section_label(ui, "Ambilight");
-                    ui.columns(4, |c| {
-                        for (i, (label, style)) in [
-                            ("Off", "OFF"),
-                            ("Video", "FOLLOW_VIDEO"),
-                            ("Audio", "FOLLOW_AUDIO"),
-                            ("Lounge", "Lounge light"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let active = ambi_style.as_deref() == Some(style);
-                            let fill = if active { pal.accent } else { pal.btn };
-                            if pill_ex(&mut c[i], pal, label, fill, 44.0, 14.0, true).clicked() {
-                                s.tv.send(Cmd::AmbiStyle(style));
-                            }
-                        }
-                    });
+                settings_section(ui, pal, "Ambilight", |ui| {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.columns(4, |c| {
+                                for (i, (label, style)) in [
+                                    ("Off", "OFF"),
+                                    ("Video", "FOLLOW_VIDEO"),
+                                    ("Audio", "FOLLOW_AUDIO"),
+                                    ("Lounge", "Lounge light"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let active = ambi_style.as_deref() == Some(style);
+                                    let fill = if active { pal.accent } else { pal.btn };
+                                    if pill_ex(&mut c[i], pal, label, fill, 42.0, 13.5, true)
+                                        .clicked()
+                                    {
+                                        s.tv.send(Cmd::AmbiStyle(style));
+                                    }
+                                }
+                            });
+                        });
                 });
             }
 
-            // Card 4: Broadcast & Colour keys
-            glass_card(ui, pal, |ui| {
-                section_label(ui, "Broadcast & Colour");
-                let mut k = Keys {
-                    tv: &s.tv,
-                    hold: &mut s.hold,
-                    pal,
-                };
-                ui.columns(4, |c| {
-                    k.key(&mut c[0], "Info", "Info", pal.btn, 44.0, false);
-                    k.key(&mut c[1], "Guide", "Find", pal.btn, 44.0, false);
-                    k.key(&mut c[2], "Text", "Teletext", pal.btn, 44.0, false);
-                    k.key(&mut c[3], "Sub", "Subtitle", pal.btn, 44.0, false);
-                });
-                ui.columns(4, |c| {
-                    k.key(&mut c[0], "Red", "RedColour", pal.red, 38.0, false);
-                    k.key(&mut c[1], "Green", "GreenColour", pal.green, 38.0, false);
-                    k.key(&mut c[2], "Yellow", "YellowColour", pal.yellow, 38.0, false);
-                    k.key(&mut c[3], "Blue", "BlueColour", pal.accent, 38.0, false);
-                });
+            settings_section(ui, pal, "Broadcast & Colour", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        let mut k = Keys {
+                            tv: &s.tv,
+                            hold: &mut s.hold,
+                            pal,
+                        };
+                        ui.columns(4, |c| {
+                            k.key(&mut c[0], "Info", "Info", pal.btn, 42.0, false);
+                            k.key(&mut c[1], "Guide", "Find", pal.btn, 42.0, false);
+                            k.key(&mut c[2], "Text", "Teletext", pal.btn, 42.0, false);
+                            k.key(&mut c[3], "Sub", "Subtitle", pal.btn, 42.0, false);
+                        });
+                        ui.columns(4, |c| {
+                            k.key(&mut c[0], "Red", "RedColour", pal.red, 36.0, false);
+                            k.key(&mut c[1], "Green", "GreenColour", pal.green, 36.0, false);
+                            k.key(&mut c[2], "Yellow", "YellowColour", pal.yellow, 36.0, false);
+                            k.key(&mut c[3], "Blue", "BlueColour", pal.accent, 36.0, false);
+                        });
+                    });
             });
+
+            ui.add_space(4.0);
         });
 }
 
@@ -1310,35 +1473,43 @@ fn quick_apps_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
     };
     let mut changed = false;
 
-    let slot_h = 74.0;
-    ui.columns(QUICK_APPS, |c| {
-        for (slot, col) in c.iter_mut().enumerate() {
-            let app = pinned_keys.get(slot).and_then(|key| {
-                s.apps_cache.iter().find(|a| {
-                    (!a.id.is_empty() && a.id == *key) || a.label.eq_ignore_ascii_case(key)
-                })
-            });
-            match app {
-                Some(a) => {
-                    let tag = format!("#{}", slot + 1);
-                    if app_tile_ex(col, pal, a, slot_h, Some(&tag)).clicked() {
-                        pinned_keys.remove(slot);
-                        changed = true;
+    let slot_h = 72.0;
+    settings_section(ui, pal, "Pinned on Remote", |ui| {
+        Frame::new()
+            .inner_margin(Margin::symmetric(10, 10))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.columns(QUICK_APPS, |c| {
+                    for (slot, col) in c.iter_mut().enumerate() {
+                        let app = pinned_keys.get(slot).and_then(|key| {
+                            s.apps_cache.iter().find(|a| {
+                                (!a.id.is_empty() && a.id == *key)
+                                    || a.label.eq_ignore_ascii_case(key)
+                            })
+                        });
+                        match app {
+                            Some(a) => {
+                                let tag = format!("#{}", slot + 1);
+                                if app_tile_ex(col, pal, a, slot_h, Some(&tag)).clicked() {
+                                    pinned_keys.remove(slot);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                pill_ex(
+                                    col,
+                                    pal,
+                                    &format!("Slot {}", slot + 1),
+                                    pal.disabled_fill,
+                                    slot_h,
+                                    13.0,
+                                    false,
+                                );
+                            }
+                        }
                     }
-                }
-                None => {
-                    pill_ex(
-                        col,
-                        pal,
-                        &format!("Slot {}", slot + 1),
-                        pal.disabled_fill,
-                        slot_h,
-                        13.0,
-                        false,
-                    );
-                }
-            }
-        }
+                });
+            });
     });
 
     let hint = if pinned_keys.len() >= QUICK_APPS {
@@ -1605,32 +1776,7 @@ fn appearance_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState, tc: &mut ThemeC
 }
 
 fn section_label(ui: &mut Ui, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .size(13.0)
-            .color(Color32::from_gray(175)),
-    );
-}
-
-/// Frosted-glass card helper for structured Media & Settings views.
-fn glass_card(ui: &mut Ui, pal: Pal, add_contents: impl FnOnce(&mut Ui)) {
-    let [r, g, b, a] = pal.btn.to_srgba_unmultiplied();
-    let fill = Color32::from_rgba_unmultiplied(
-        r.saturating_sub(14),
-        g.saturating_sub(14),
-        b.saturating_sub(14),
-        a.min(180),
-    );
-    let stroke = egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
-    Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
-        });
+    ui.label(RichText::new(text).size(13.0).color(TEXT_SECONDARY));
 }
 
 /// Dedicated Privacy Policy, Terms of Use & App Info page inside Settings.
@@ -2213,20 +2359,20 @@ struct Setup {
 }
 
 /// Read-only value display; input comes from the on-screen keypad.
-fn value_box(ui: &mut Ui, text: &str, placeholder: &str) {
+fn value_box(ui: &mut Ui, pal: Pal, text: &str, placeholder: &str) {
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(0x16, 0x19, 0x20, 215))
-        .corner_radius(CornerRadius::same(12))
+        .fill(settings_surface(pal))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height(56.0);
             ui.centered_and_justified(|ui| {
                 if text.is_empty() {
-                    ui.label(RichText::new(placeholder).size(26.0).weak());
+                    ui.label(RichText::new(placeholder).size(24.0).color(TEXT_MUTED));
                 } else {
                     ui.label(
                         RichText::new(text)
-                            .size(30.0)
+                            .size(28.0)
                             .strong()
                             .color(Color32::WHITE),
                     );
@@ -2544,46 +2690,62 @@ impl Setup {
                 let gap = ui.spacing().item_spacing.y;
                 match self.step {
                     Step::Pick => {
-                        ui.label(
-                            RichText::new("Find your TV")
-                                .heading()
-                                .color(Color32::WHITE),
-                        );
+                        if self.prev_cfg.is_some() {
+                            if subpage_header(ui, pal, "Select TV") && !busy {
+                                cancelled_cfg = self.prev_cfg.take();
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Connect your TV")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        }
                         let hint = if busy {
                             msg.clone()
                         } else if scanning {
-                            "Searching your network…".to_owned()
+                            "Searching your local Wi-Fi network...".to_owned()
                         } else if found.is_empty() {
                             msg.clone()
                         } else {
-                            "Tap your TV to connect.".to_owned()
+                            "Tap a discovered TV to connect.".to_owned()
                         };
-                        ui.label(RichText::new(hint).color(Color32::from_gray(180)));
+                        ui.label(RichText::new(hint).size(13.5).color(TEXT_SECONDARY));
+                        ui.add_space(4.0);
+
                         let mut chosen: Option<Found> = None;
-                        for f in found.iter().take(5) {
-                            let title = if f.name.is_empty() {
-                                f.model.clone()
-                            } else {
-                                f.name.clone()
-                            };
-                            let label = if f.secure {
-                                title
-                            } else {
-                                format!("{title} (HTTP)")
-                            };
-                            if pill_ex(
-                                ui,
-                                pal,
-                                &label,
-                                pal.accent,
-                                64.0,
-                                18.0,
-                                !busy && f.compatible(),
-                            )
-                            .clicked()
-                            {
-                                chosen = Some(f.clone());
-                            }
+                        if !found.is_empty() {
+                            settings_section(ui, pal, "Discovered TVs", |ui| {
+                                for (idx, f) in found.iter().take(5).enumerate() {
+                                    if idx > 0 {
+                                        settings_divider(ui);
+                                    }
+                                    let title = if f.name.is_empty() {
+                                        f.model.clone()
+                                    } else {
+                                        f.name.clone()
+                                    };
+                                    let sub = if f.secure {
+                                        "Encrypted JointSpace v6 · PIN pairing"
+                                    } else {
+                                        "Local JointSpace v6 · Direct connect"
+                                    };
+                                    if settings_row(
+                                        ui,
+                                        pal,
+                                        SettingsIcon::Tv,
+                                        &title,
+                                        Some(sub),
+                                        RowTrailing::Chevron,
+                                        !busy && f.compatible(),
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(f.clone());
+                                    }
+                                }
+                            });
                         }
                         if have_unsaved
                             && pill_ex(
@@ -2591,8 +2753,8 @@ impl Setup {
                                 pal,
                                 "Use TV without saving",
                                 pal.yellow,
-                                50.0,
-                                16.0,
+                                46.0,
+                                15.0,
                                 true,
                             )
                             .clicked()
@@ -2600,12 +2762,7 @@ impl Setup {
                             use_unsaved_cfg = lock(&self.shared).unsaved.take();
                         }
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                            if self.prev_cfg.is_some()
-                                && pill_ex(ui, pal, "Cancel", pal.btn, 50.0, 16.0, !busy).clicked()
-                            {
-                                cancelled_cfg = self.prev_cfg.take();
-                            }
-                            if pill_ex(ui, pal, "Enter IP manually", pal.btn, 50.0, 16.0, !busy)
+                            if pill_ex(ui, pal, "Enter IP manually", pal.btn, 48.0, 15.0, !busy)
                                 .clicked()
                             {
                                 self.bump_epoch();
@@ -2616,13 +2773,13 @@ impl Setup {
                                 ui,
                                 pal,
                                 if scanning {
-                                    "Scanning…"
+                                    "Scanning..."
                                 } else {
                                     "Scan again"
                                 },
-                                pal.btn,
-                                50.0,
-                                16.0,
+                                pal.accent,
+                                48.0,
+                                15.0,
                                 !scanning && !busy,
                             )
                             .clicked()
@@ -2635,45 +2792,48 @@ impl Setup {
                         }
                     }
                     Step::Manual => {
-                        ui.label(RichText::new("TV address").heading().color(Color32::WHITE));
-                        if !msg.is_empty() {
-                            ui.label(RichText::new(msg).color(Color32::from_rgb(0xF8, 0x71, 0x71)));
+                        if subpage_header(ui, pal, "TV address") {
+                            self.bump_epoch();
+                            lock(&self.shared).msg.clear();
+                            self.step = Step::Pick;
                         }
-                        value_box(ui, &self.host, "192.168.1.x");
+                        if !msg.is_empty() {
+                            ui.label(RichText::new(msg).size(13.0).color(TEXT_ERROR));
+                        }
+                        value_box(ui, pal, &self.host, "192.168.1.x");
                         let kh =
-                            ((ui.available_height() - 54.0 - gap * 5.0) / 4.0).clamp(36.0, 90.0);
+                            ((ui.available_height() - 52.0 - gap * 5.0) / 4.0).clamp(36.0, 86.0);
                         keypad(ui, pal, &mut self.host, ".", kh);
-                        ui.columns(2, |c| {
-                            if pill_ex(&mut c[0], pal, "Back", pal.btn, 54.0, 18.0, true).clicked()
-                            {
-                                self.bump_epoch();
-                                lock(&self.shared).msg.clear();
-                                self.step = Step::Pick;
-                            }
-                            if pill_ex(
-                                &mut c[1],
-                                pal,
-                                "Connect",
-                                pal.accent,
-                                54.0,
-                                18.0,
-                                !self.host.trim().is_empty(),
-                            )
-                            .clicked()
-                            {
-                                self.connect_manual(ctx);
-                            }
-                        });
+                        if pill_ex(
+                            ui,
+                            pal,
+                            "Connect",
+                            pal.accent,
+                            50.0,
+                            16.5,
+                            !self.host.trim().is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.connect_manual(ctx);
+                        }
                     }
                     Step::Pin => {
-                        ui.label(RichText::new("Enter PIN").heading().color(Color32::WHITE));
+                        if subpage_header(ui, pal, "Enter PIN") && !busy {
+                            self.bump_epoch();
+                            let mut s = lock(&self.shared);
+                            s.session = None;
+                            s.msg.clear();
+                            self.step = Step::Pick;
+                        }
                         ui.label(
                             RichText::new(if busy && msg.is_empty() {
-                                "Working…".to_owned()
+                                "Working...".to_owned()
                             } else {
                                 msg
                             })
-                            .color(Color32::from_gray(180)),
+                            .size(13.5)
+                            .color(TEXT_SECONDARY),
                         );
                         if have_unsaved
                             && pill_ex(
@@ -2681,54 +2841,44 @@ impl Setup {
                                 pal,
                                 "Use TV without saving",
                                 pal.yellow,
-                                48.0,
-                                16.0,
+                                46.0,
+                                15.0,
                                 true,
                             )
                             .clicked()
                         {
                             use_unsaved_cfg = lock(&self.shared).unsaved.take();
                         }
-                        value_box(ui, &self.pin, "PIN");
+                        value_box(ui, pal, &self.pin, "PIN");
                         let kh =
-                            ((ui.available_height() - 54.0 - gap * 5.0) / 4.0).clamp(36.0, 90.0);
+                            ((ui.available_height() - 52.0 - gap * 5.0) / 4.0).clamp(36.0, 86.0);
                         keypad(ui, pal, &mut self.pin, "Clear", kh);
-                        ui.columns(if have_session { 3 } else { 2 }, |c| {
-                            if pill_ex(&mut c[0], pal, "Back", pal.btn, 54.0, 18.0, !busy).clicked()
-                            {
-                                self.bump_epoch();
-                                let mut s = lock(&self.shared);
-                                s.session = None;
-                                s.msg.clear();
-                                self.step = Step::Pick;
-                            }
-                            if have_session {
-                                if pill_ex(&mut c[1], pal, "New PIN", pal.btn, 54.0, 16.0, !busy)
+                        if have_session {
+                            ui.columns(2, |c| {
+                                if pill_ex(&mut c[0], pal, "New PIN", pal.btn, 50.0, 15.5, !busy)
                                     .clicked()
                                 {
                                     self.request_pin(ctx);
                                 }
                                 if pill_ex(
-                                    &mut c[2],
+                                    &mut c[1],
                                     pal,
                                     "Pair",
                                     pal.accent,
-                                    54.0,
-                                    18.0,
+                                    50.0,
+                                    16.5,
                                     !busy && !self.pin.trim().is_empty(),
                                 )
                                 .clicked()
                                 {
                                     self.pair(ctx);
                                 }
-                            } else if pill_ex(
-                                &mut c[1], pal, "New PIN", pal.accent, 54.0, 18.0, !busy,
-                            )
+                            });
+                        } else if pill_ex(ui, pal, "New PIN", pal.accent, 50.0, 16.5, !busy)
                             .clicked()
-                            {
-                                self.request_pin(ctx);
-                            }
-                        });
+                        {
+                            self.request_pin(ctx);
+                        }
                     }
                 }
             });
