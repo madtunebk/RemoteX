@@ -923,20 +923,386 @@ fn app_key(app: &App) -> String {
 }
 
 /// Interactive picker for choosing the Top 3 Quick Apps shown on the Main tab.
-fn quick_apps_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
+/// Subtle container fill derived from the active theme (no heavy borders).
+fn settings_surface(pal: Pal) -> Color32 {
+    let [r, g, b, a] = pal.btn.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(
+        r.saturating_sub(8),
+        g.saturating_sub(8),
+        b.saturating_sub(8),
+        a.min(220),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum SettingsIcon {
+    Tv,
+    Power,
+    Screen,
+    Ambilight,
+    Broadcast,
+    Sliders,
+    Aspect,
+    Refresh,
+    Palette,
+    Apps,
+    Haptics,
+    Shield,
+    Info,
+}
+
+#[derive(Clone, Copy)]
+enum RowTrailing<'a> {
+    Chevron,
+    Value(&'a str),
+    ValueChevron(&'a str),
+    Switch(bool),
+}
+
+fn paint_back_arrow(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let st = egui::Stroke::new(2.0_f32, col);
+    p.line_segment([c + vec2(-6.0, 0.0), c + vec2(6.0, 0.0)], st);
+    p.line_segment([c + vec2(-6.0, 0.0), c + vec2(-1.0, -5.0)], st);
+    p.line_segment([c + vec2(-6.0, 0.0), c + vec2(-1.0, 5.0)], st);
+}
+
+fn paint_chevron(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let st = egui::Stroke::new(1.8_f32, col);
+    p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.5, 0.0)], st);
+    p.line_segment([c + vec2(2.5, 0.0), c + vec2(-2.5, 4.5)], st);
+}
+
+fn paint_switch(p: &egui::Painter, rect: egui::Rect, on: bool, pal: Pal, enabled: bool) {
+    let r = rect.height() * 0.5;
+    let track = if !enabled {
+        pal.disabled_fill
+    } else if on {
+        pal.accent
+    } else {
+        lighten(settings_surface(pal), 18)
+    };
+    p.rect_filled(rect, CornerRadius::same(r.round() as u8), track);
+    if !on {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(r.round() as u8),
+            egui::Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let thumb_r = r - 3.0;
+    let thumb_x = if on {
+        rect.right() - r
+    } else {
+        rect.left() + r
+    };
+    let thumb_col = if !enabled {
+        Color32::from_gray(120)
+    } else if on {
+        text_on(pal.accent)
+    } else {
+        Color32::from_gray(215)
+    };
+    p.circle_filled(egui::pos2(thumb_x, rect.center().y), thumb_r, thumb_col);
+}
+
+fn paint_settings_icon(p: &egui::Painter, rect: egui::Rect, icon: SettingsIcon, col: Color32) {
+    let c = rect.center();
+    let st = egui::Stroke::new(1.6_f32, col);
+    match icon {
+        SettingsIcon::Tv => {
+            let screen = egui::Rect::from_center_size(c + vec2(0.0, -1.5), vec2(15.0, 10.5));
+            p.rect_stroke(screen, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-4.0, 6.0), c + vec2(4.0, 6.0)], st);
+        }
+        SettingsIcon::Power => {
+            p.circle_stroke(c + vec2(0.0, 0.5), 6.0, st);
+            p.line_segment([c + vec2(0.0, -7.0), c + vec2(0.0, -1.0)], st);
+        }
+        SettingsIcon::Screen => {
+            let screen = egui::Rect::from_center_size(c, vec2(15.0, 10.5));
+            p.rect_stroke(screen, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-6.5, 5.5), c + vec2(6.5, -5.5)], st);
+        }
+        SettingsIcon::Ambilight => {
+            let inner = egui::Rect::from_center_size(c, vec2(8.0, 6.0));
+            p.rect_stroke(inner, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, -8.5)], st);
+            p.line_segment([c + vec2(0.0, 6.0), c + vec2(0.0, 8.5)], st);
+            p.line_segment([c + vec2(-6.5, 0.0), c + vec2(-9.0, 0.0)], st);
+            p.line_segment([c + vec2(6.5, 0.0), c + vec2(9.0, 0.0)], st);
+        }
+        SettingsIcon::Broadcast => {
+            let box_r = egui::Rect::from_center_size(c + vec2(0.0, 2.0), vec2(14.0, 9.5));
+            p.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-3.5, -6.5), c + vec2(0.0, -2.5)], st);
+            p.line_segment([c + vec2(3.5, -6.5), c + vec2(0.0, -2.5)], st);
+        }
+        SettingsIcon::Sliders => {
+            p.line_segment([c + vec2(-7.0, -3.5), c + vec2(7.0, -3.5)], st);
+            p.circle_filled(c + vec2(-2.5, -3.5), 2.3, col);
+            p.line_segment([c + vec2(-7.0, 3.5), c + vec2(7.0, 3.5)], st);
+            p.circle_filled(c + vec2(2.5, 3.5), 2.3, col);
+        }
+        SettingsIcon::Aspect => {
+            let frame = egui::Rect::from_center_size(c, vec2(15.5, 11.0));
+            p.rect_stroke(frame, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-4.5, -2.5), c + vec2(-2.0, -2.5)], st);
+            p.line_segment([c + vec2(-4.5, -2.5), c + vec2(-4.5, 0.0)], st);
+            p.line_segment([c + vec2(4.5, 2.5), c + vec2(2.0, 2.5)], st);
+            p.line_segment([c + vec2(4.5, 2.5), c + vec2(4.5, 0.0)], st);
+        }
+        SettingsIcon::Refresh => {
+            p.circle_stroke(c, 5.8, st);
+            p.line_segment([c + vec2(3.2, -5.8), c + vec2(6.2, -3.2)], st);
+            p.line_segment([c + vec2(6.2, -3.2), c + vec2(2.6, -2.0)], st);
+        }
+        SettingsIcon::Palette => {
+            p.circle_stroke(c, 6.8, st);
+            p.circle_filled(c + vec2(-2.5, -2.0), 1.4, col);
+            p.circle_filled(c + vec2(2.5, -2.0), 1.4, col);
+            p.circle_filled(c + vec2(-2.0, 2.5), 1.4, col);
+        }
+        SettingsIcon::Apps => {
+            for (dx, dy) in [(-3.6, -3.6), (3.6, -3.6), (-3.6, 3.6), (3.6, 3.6)] {
+                let sq = egui::Rect::from_center_size(c + vec2(dx, dy), vec2(5.2, 5.2));
+                p.rect_stroke(sq, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            }
+        }
+        SettingsIcon::Haptics => {
+            let phone = egui::Rect::from_center_size(c, vec2(7.0, 12.5));
+            p.rect_stroke(phone, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([c + vec2(-6.5, -3.5), c + vec2(-6.5, 3.5)], st);
+            p.line_segment([c + vec2(6.5, -3.5), c + vec2(6.5, 3.5)], st);
+        }
+        SettingsIcon::Shield => {
+            let pts = vec![
+                c + vec2(0.0, -7.2),
+                c + vec2(6.0, -4.5),
+                c + vec2(5.2, 1.5),
+                c + vec2(0.0, 7.2),
+                c + vec2(-5.2, 1.5),
+                c + vec2(-6.0, -4.5),
+            ];
+            p.add(egui::Shape::closed_line(pts, st));
+        }
+        SettingsIcon::Info => {
+            p.circle_stroke(c, 6.8, st);
+            p.circle_filled(c + vec2(0.0, -3.0), 1.1, col);
+            p.line_segment([c + vec2(0.0, -0.5), c + vec2(0.0, 4.0)], st);
+        }
+    }
+}
+
+/// Consistent native-style subpage header with painted back arrow + title.
+fn subpage_header(ui: &mut Ui, pal: Pal, title: &str) -> bool {
+    let mut back = false;
     ui.horizontal(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+        let bg = if resp.is_pointer_button_down_on() {
+            lighten(pal.btn, 36)
+        } else if resp.hovered() {
+            lighten(pal.btn, 12)
+        } else {
+            settings_surface(pal)
+        };
+        ui.painter().circle_filled(rect.center(), 18.0, bg);
+        paint_back_arrow(ui.painter(), rect.center(), Color32::WHITE);
+        if resp.clicked() {
+            crate::haptic_tap();
+            back = true;
+        }
+        ui.add_space(6.0);
         ui.label(
-            RichText::new("Quick apps (top 3)")
+            RichText::new(title)
+                .size(19.0)
                 .strong()
                 .color(Color32::WHITE),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.set_max_width(72.0);
-            if pill_ex(ui, pal, "Done", pal.accent, 32.0, 14.0, true).clicked() {
-                s.settings_view = SettingsView::Main;
-            }
-        });
     });
+    ui.add_space(6.0);
+    back
+}
+
+/// Category header + subtly rounded borderless container for stacked settings rows.
+fn settings_section(ui: &mut Ui, pal: Pal, title: &str, add_rows: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(title.to_uppercase())
+                .size(11.5)
+                .strong()
+                .color(Color32::from_gray(165)),
+        );
+    });
+    ui.add_space(2.0);
+    Frame::new()
+        .fill(settings_surface(pal))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(0, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add_rows(ui);
+        });
+}
+
+/// Subtle hairline separator indented past the leading icon.
+fn settings_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 54.0, y),
+            egui::pos2(rect.right() - 14.0, y),
+        ],
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+    );
+}
+
+/// Reusable Android-style settings row: leading icon, title, optional subtitle, trailing control.
+fn settings_row(
+    ui: &mut Ui,
+    pal: Pal,
+    icon: SettingsIcon,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: RowTrailing<'_>,
+    enabled: bool,
+) -> egui::Response {
+    let h = if subtitle.is_some() { 56.0 } else { 48.0 };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
+    let p = ui.painter_at(rect);
+
+    if enabled && resp.is_pointer_button_down_on() {
+        p.rect_filled(
+            rect.shrink2(vec2(4.0, 1.0)),
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
+    } else if enabled && resp.hovered() {
+        p.rect_filled(
+            rect.shrink2(vec2(4.0, 1.0)),
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        );
+    }
+
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+
+    // Leading icon inside subtle circular badge
+    let icon_center = egui::pos2(rect.left() + 28.0, rect.center().y);
+    let [ar, ag, ab, _] = pal.accent.to_srgba_unmultiplied();
+    let badge_fill = if enabled {
+        Color32::from_rgba_unmultiplied(ar, ag, ab, 34)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+    };
+    let icon_col = if enabled {
+        lighten(pal.accent, 35)
+    } else {
+        Color32::from_gray(115)
+    };
+    p.circle_filled(icon_center, 15.0, badge_fill);
+    paint_settings_icon(
+        &p,
+        egui::Rect::from_center_size(icon_center, vec2(18.0, 18.0)),
+        icon,
+        icon_col,
+    );
+
+    // Trailing control layout & painting
+    let right_edge = rect.right() - 14.0;
+    let muted = Color32::from_gray(165);
+    let chevron_col = if enabled {
+        Color32::from_gray(155)
+    } else {
+        Color32::from_gray(95)
+    };
+    let text_right = match trailing {
+        RowTrailing::Chevron => {
+            paint_chevron(
+                &p,
+                egui::pos2(right_edge - 4.0, rect.center().y),
+                chevron_col,
+            );
+            right_edge - 18.0
+        }
+        RowTrailing::Value(val) => {
+            let g = layout_fit(&p, val, 13.0, 10.5, 110.0, muted);
+            let vx = right_edge - g.size().x;
+            let vy = rect.center().y - g.size().y / 2.0;
+            p.galley(egui::pos2(snap(vx), snap(vy)), g, muted);
+            vx - 10.0
+        }
+        RowTrailing::ValueChevron(val) => {
+            paint_chevron(
+                &p,
+                egui::pos2(right_edge - 4.0, rect.center().y),
+                chevron_col,
+            );
+            let g = layout_fit(&p, val, 13.0, 10.5, 96.0, muted);
+            let vx = right_edge - 16.0 - g.size().x;
+            let vy = rect.center().y - g.size().y / 2.0;
+            p.galley(egui::pos2(snap(vx), snap(vy)), g, muted);
+            vx - 10.0
+        }
+        RowTrailing::Switch(on) => {
+            let sw = egui::Rect::from_center_size(
+                egui::pos2(right_edge - 21.0, rect.center().y),
+                vec2(42.0, 24.0),
+            );
+            paint_switch(&p, sw, on, pal, enabled);
+            sw.left() - 10.0
+        }
+    };
+
+    // Title + optional subtitle
+    let text_left = rect.left() + 54.0;
+    let max_w = (text_right - text_left).max(40.0);
+    let title_col = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(120)
+    };
+    let sub_col = if enabled {
+        Color32::from_gray(165)
+    } else {
+        Color32::from_gray(100)
+    };
+    if let Some(sub) = subtitle {
+        let tg = layout_fit(&p, title, 14.5, 11.5, max_w, title_col);
+        let sg = layout_fit(&p, sub, 12.0, 10.0, max_w, sub_col);
+        let total_h = tg.size().y + sg.size().y + 2.0;
+        let y0 = rect.center().y - total_h / 2.0;
+        p.galley(egui::pos2(snap(text_left), snap(y0)), tg.clone(), title_col);
+        p.galley(
+            egui::pos2(snap(text_left), snap(y0 + tg.size().y + 2.0)),
+            sg,
+            sub_col,
+        );
+    } else {
+        let tg = layout_fit(&p, title, 14.5, 11.5, max_w, title_col);
+        let y0 = rect.center().y - tg.size().y / 2.0;
+        p.galley(egui::pos2(snap(text_left), snap(y0)), tg, title_col);
+    }
+
+    if enabled && resp.clicked() {
+        crate::haptic_tap();
+    }
+    resp
+}
+
+fn quick_apps_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
+    if subpage_header(ui, pal, "Quick apps (top 3)") {
+        s.settings_view = SettingsView::Main;
+    }
 
     let mut pinned_keys: Vec<String> = match &s.favorites {
         Some(f) => f.apps.clone(),
@@ -1075,121 +1441,163 @@ fn quick_apps_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
 
 /// Theme presets, Accent swatches, custom Background Photo picker, and glass opacity sliders.
 fn appearance_editor(ui: &mut Ui, pal: Pal, s: &mut RemoteState, tc: &mut ThemeCtrl<'_>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Theme & Background")
-                .strong()
-                .color(Color32::WHITE),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.set_max_width(72.0);
-            if pill_ex(ui, pal, "Done", pal.accent, 32.0, 14.0, true).clicked() {
-                s.settings_view = SettingsView::Main;
-            }
-        });
-    });
+    if subpage_header(ui, pal, "Theme & background") {
+        s.settings_view = SettingsView::Main;
+    }
 
     let mut theme_changed = false;
 
-    section_label(ui, "Color Theme");
-    for row in PRESETS.chunks(3) {
-        ui.columns(3, |c| {
-            for (i, preset) in row.iter().enumerate() {
-                let active = tc.theme.bg == preset.bg && tc.theme.btn == preset.btn;
-                let fill = Color32::from_rgb(preset.btn[0], preset.btn[1], preset.btn[2]);
-                let resp = pill_ex(&mut c[i], pal, preset.name, fill, 44.0, 14.0, true);
-                if active {
-                    c[i].painter().rect_stroke(
-                        resp.rect.shrink(1.0),
-                        CornerRadius::same(12),
-                        egui::Stroke::new(
-                            2.0_f32,
-                            Color32::from_rgb(preset.accent[0], preset.accent[1], preset.accent[2]),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if resp.clicked() {
-                    tc.theme.apply_preset(*preset);
-                    theme_changed = true;
-                }
-            }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            settings_section(ui, pal, "Color Theme", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        for row in PRESETS.chunks(3) {
+                            ui.columns(3, |c| {
+                                for (i, preset) in row.iter().enumerate() {
+                                    let active =
+                                        tc.theme.bg == preset.bg && tc.theme.btn == preset.btn;
+                                    let fill = Color32::from_rgb(
+                                        preset.btn[0],
+                                        preset.btn[1],
+                                        preset.btn[2],
+                                    );
+                                    let resp = pill_ex(
+                                        &mut c[i],
+                                        pal,
+                                        preset.name,
+                                        fill,
+                                        42.0,
+                                        13.5,
+                                        true,
+                                    );
+                                    if active {
+                                        c[i].painter().rect_stroke(
+                                            resp.rect.shrink(1.0),
+                                            CornerRadius::same(12),
+                                            egui::Stroke::new(
+                                                2.0_f32,
+                                                Color32::from_rgb(
+                                                    preset.accent[0],
+                                                    preset.accent[1],
+                                                    preset.accent[2],
+                                                ),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        tc.theme.apply_preset(*preset);
+                                        theme_changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+            settings_section(ui, pal, "Accent Color", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        for row in ACCENT_SWATCHES.chunks(4) {
+                            ui.columns(4, |c| {
+                                for (i, &(name, rgb)) in row.iter().enumerate() {
+                                    let active = tc.theme.accent == rgb;
+                                    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let resp = pill_ex(&mut c[i], pal, name, col, 36.0, 12.5, true);
+                                    if active {
+                                        c[i].painter().rect_stroke(
+                                            resp.rect.shrink(1.0),
+                                            CornerRadius::same(12),
+                                            egui::Stroke::new(2.5_f32, Color32::WHITE),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        tc.theme.accent = rgb;
+                                        theme_changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+            settings_section(ui, pal, "Background Photo", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        ui.columns(2, |c| {
+                            if pill_ex(&mut c[0], pal, "Pick photo", pal.accent, 42.0, 14.0, true)
+                                .clicked()
+                            {
+                                *tc.watch_bg_until =
+                                    Some(Instant::now() + Duration::from_secs(120));
+                                if let Err(e) = theme::open_photo_picker(c[0].ctx()) {
+                                    let mut sh = lock(&s.tv.shared);
+                                    sh.status = format!("Photo picker: {e}");
+                                    sh.status_ok = false;
+                                }
+                            }
+                            if pill_ex(
+                                &mut c[1],
+                                pal,
+                                "Clear photo",
+                                pal.btn,
+                                42.0,
+                                14.0,
+                                tc.has_bg,
+                            )
+                            .clicked()
+                            {
+                                if let Err(e) = theme::clear_background() {
+                                    let mut sh = lock(&s.tv.shared);
+                                    sh.status = format!("Clear photo: {e}");
+                                    sh.status_ok = false;
+                                } else {
+                                    *tc.bg_dirty = true;
+                                }
+                            }
+                        });
+
+                        #[cfg(not(target_os = "android"))]
+                        ui.label(
+                            RichText::new(
+                                "Tip: you can also drag & drop any PNG/JPG/WebP onto this window.",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_gray(165)),
+                        );
+
+                        if tc.has_bg {
+                            let op_pct = (tc.theme.btn_opacity * 100.0).round() as u32;
+                            section_label(ui, &format!("Button opacity  {op_pct}%"));
+                            if touch_slider(
+                                ui,
+                                pal,
+                                &mut tc.theme.btn_opacity,
+                                0.35..=1.0,
+                                pal.accent,
+                            ) {
+                                theme_changed = true;
+                            }
+                            let dim_pct = (tc.theme.bg_dim * 100.0).round() as u32;
+                            section_label(ui, &format!("Background dim  {dim_pct}%"));
+                            if touch_slider(ui, pal, &mut tc.theme.bg_dim, 0.0..=0.85, pal.accent) {
+                                theme_changed = true;
+                            }
+                        }
+                    });
+            });
         });
-    }
-
-    section_label(ui, "Accent Color");
-    for row in ACCENT_SWATCHES.chunks(4) {
-        ui.columns(4, |c| {
-            for (i, &(name, rgb)) in row.iter().enumerate() {
-                let active = tc.theme.accent == rgb;
-                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                let resp = pill_ex(&mut c[i], pal, name, col, 38.0, 13.0, true);
-                if active {
-                    c[i].painter().rect_stroke(
-                        resp.rect.shrink(1.0),
-                        CornerRadius::same(12),
-                        egui::Stroke::new(2.5_f32, Color32::WHITE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if resp.clicked() {
-                    tc.theme.accent = rgb;
-                    theme_changed = true;
-                }
-            }
-        });
-    }
-
-    section_label(ui, "Background Photo");
-    ui.columns(2, |c| {
-        if pill_ex(&mut c[0], pal, "Pick photo", pal.accent, 46.0, 15.0, true).clicked() {
-            *tc.watch_bg_until = Some(Instant::now() + Duration::from_secs(120));
-            if let Err(e) = theme::open_photo_picker(c[0].ctx()) {
-                let mut sh = lock(&s.tv.shared);
-                sh.status = format!("Photo picker: {e}");
-                sh.status_ok = false;
-            }
-        }
-        if pill_ex(
-            &mut c[1],
-            pal,
-            "Clear photo",
-            pal.btn,
-            46.0,
-            15.0,
-            tc.has_bg,
-        )
-        .clicked()
-        {
-            if let Err(e) = theme::clear_background() {
-                let mut sh = lock(&s.tv.shared);
-                sh.status = format!("Clear photo: {e}");
-                sh.status_ok = false;
-            } else {
-                *tc.bg_dirty = true;
-            }
-        }
-    });
-
-    #[cfg(not(target_os = "android"))]
-    ui.label(
-        RichText::new("Tip: you can also drag & drop any PNG/JPG/WebP onto this window.")
-            .size(12.5)
-            .color(Color32::from_gray(165)),
-    );
-
-    if tc.has_bg {
-        let op_pct = (tc.theme.btn_opacity * 100.0).round() as u32;
-        section_label(ui, &format!("Button opacity  {op_pct}%"));
-        if touch_slider(ui, pal, &mut tc.theme.btn_opacity, 0.35..=1.0, pal.accent) {
-            theme_changed = true;
-        }
-        let dim_pct = (tc.theme.bg_dim * 100.0).round() as u32;
-        section_label(ui, &format!("Background dim  {dim_pct}%"));
-        if touch_slider(ui, pal, &mut tc.theme.bg_dim, 0.0..=0.85, pal.accent) {
-            theme_changed = true;
-        }
-    }
 
     if theme_changed {
         let _ = tc.theme.save();
@@ -1227,21 +1635,9 @@ fn glass_card(ui: &mut Ui, pal: Pal, add_contents: impl FnOnce(&mut Ui)) {
 
 /// Dedicated Privacy Policy, Terms of Use & App Info page inside Settings.
 fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui(vec2(86.0, 38.0), |ui| {
-            if pill_ex(ui, pal, "< Back", pal.btn, 38.0, 14.5, true).clicked() {
-                s.settings_view = SettingsView::Main;
-            }
-        });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Privacy & Terms")
-                .size(19.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-    });
-    ui.add_space(8.0);
+    if subpage_header(ui, pal, "Privacy & Terms") {
+        s.settings_view = SettingsView::Main;
+    }
 
     let bullet = |ui: &mut Ui, accent: Color32, title: &str, desc: &str| {
         ui.horizontal(|ui| {
@@ -1266,7 +1662,7 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
                 ui.label(
                     RichText::new(desc)
                         .size(12.5)
-                        .color(Color32::from_gray(190)),
+                        .color(Color32::from_gray(185)),
                 );
             });
     };
@@ -1276,105 +1672,186 @@ fn legal_view(ui: &mut Ui, pal: Pal, s: &mut RemoteState) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
 
-            // Card 1: App identity + license badge
-            glass_card(ui, pal, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("RemoteX")
-                            .size(18.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                    ui.add_space(4.0);
-                    Frame::new()
-                        .fill(pal.accent)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
+            settings_section(ui, pal, "About", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                    .size(11.5)
+                                RichText::new("RemoteX")
+                                    .size(17.0)
                                     .strong()
-                                    .color(text_on(pal.accent)),
+                                    .color(Color32::WHITE),
                             );
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(pal.accent)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(text_on(pal.accent)),
+                                    );
+                                });
                         });
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Native remote control for Philips JointSpace v6 TVs.")
-                        .size(13.0)
-                        .color(Color32::from_gray(200)),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("PolyForm Noncommercial License 1.0.0 · Source-Available")
-                        .size(12.0)
-                        .color(pal.accent),
-                );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Native remote control for Philips JointSpace v6 TVs.")
+                                .size(13.0)
+                                .color(Color32::from_gray(195)),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "PolyForm Noncommercial License 1.0.0 · Source-Available",
+                            )
+                            .size(12.0)
+                            .color(lighten(pal.accent, 30)),
+                        );
+                    });
             });
 
-            // Card 2: Privacy Policy
-            glass_card(ui, pal, |ui| {
-                ui.label(
-                    RichText::new("Privacy Policy")
-                        .size(15.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(6.0);
-                bullet(
-                    ui,
-                    pal.green,
-                    "Zero data collection",
-                    "No analytics, telemetry, tracking, crash reports, or accounts.",
-                );
-                bullet(
-                    ui,
-                    pal.green,
-                    "100% local Wi-Fi",
-                    "Commands go directly from this device to your TV. No cloud servers.",
-                );
-                bullet(
-                    ui,
-                    pal.green,
-                    "Stored only on your device",
-                    "Pairing keys, favorites, themes, and custom photos stay local.",
-                );
+            settings_section(ui, pal, "Privacy Policy", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        bullet(
+                            ui,
+                            pal.green,
+                            "Zero data collection",
+                            "No analytics, telemetry, tracking, crash reports, or accounts.",
+                        );
+                        bullet(
+                            ui,
+                            pal.green,
+                            "100% local Wi-Fi",
+                            "Commands go directly from this device to your TV. No cloud servers.",
+                        );
+                        bullet(
+                            ui,
+                            pal.green,
+                            "Stored only on your device",
+                            "Pairing keys, favorites, themes, and custom photos stay local.",
+                        );
+                    });
             });
 
-            // Card 3: Terms & License
-            glass_card(ui, pal, |ui| {
-                ui.label(
-                    RichText::new("Terms of Use & License")
-                        .size(15.5)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(6.0);
-                bullet(
-                    ui,
-                    pal.accent,
-                    "Personal & non-commercial use",
-                    "Free to use, study, and modify for personal purposes. Commercial use, resale, or ad monetization requires written permission from the author.",
-                );
-                bullet(
-                    ui,
-                    pal.yellow,
-                    "Unofficial project",
-                    "Not affiliated with or endorsed by Philips or TP Vision. All trademarks belong to their respective owners.",
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Provided \"as is\", without warranty of any kind.")
-                        .size(12.0)
-                        .italics()
-                        .color(Color32::from_gray(165)),
-                );
+            settings_section(ui, pal, "Terms of Use & License", |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        bullet(
+                            ui,
+                            pal.accent,
+                            "Personal & non-commercial use",
+                            "Free to use, study, and modify for personal purposes. Commercial use, resale, or ad monetization requires written permission from the author.",
+                        );
+                        bullet(
+                            ui,
+                            pal.yellow,
+                            "Unofficial project",
+                            "Not affiliated with or endorsed by Philips or TP Vision. All trademarks belong to their respective owners.",
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Provided \"as is\", without warranty of any kind.")
+                                .size(12.0)
+                                .italics()
+                                .color(Color32::from_gray(160)),
+                        );
+                    });
             });
         });
 }
 
-/// Power, Screen, Volume, Ambilight, TV menus, Quick Apps, Theme & BG, and connection tools.
+/// Compact connected-device summary card at the top of Settings.
+fn connected_device_card(ui: &mut Ui, pal: Pal, s: &RemoteState, connected: Option<bool>) {
+    let tv_name = if s.cfg.secure {
+        "Philips Android TV"
+    } else {
+        "Philips Smart TV"
+    };
+    let (status_text, dot_col) = match connected {
+        Some(true) if s.cfg.secure => ("Connected · Encrypted JointSpace v6", pal.green),
+        Some(true) => ("Connected · Local JointSpace v6", pal.green),
+        Some(false) => ("Disconnected · Tap Change TV or Wake TV", pal.red),
+        None => ("Connecting to TV...", pal.yellow),
+    };
+
+    Frame::new()
+        .fill(settings_surface(pal))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                let [ar, ag, ab, _] = pal.accent.to_srgba_unmultiplied();
+                ui.painter().circle_filled(
+                    icon_rect.center(),
+                    20.0,
+                    Color32::from_rgba_unmultiplied(ar, ag, ab, 42),
+                );
+                paint_settings_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(icon_rect.center(), vec2(20.0, 20.0)),
+                    SettingsIcon::Tv,
+                    lighten(pal.accent, 35),
+                );
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tv_name)
+                                .size(15.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                    });
+                    ui.label(
+                        RichText::new(status_text)
+                            .size(12.0)
+                            .color(Color32::from_gray(170)),
+                    );
+                });
+            });
+        });
+}
+
+fn ambi_label(style: Option<&str>) -> &'static str {
+    match style {
+        Some("OFF") => "Off",
+        Some("FOLLOW_VIDEO") => "Video",
+        Some("FOLLOW_AUDIO") => "Audio",
+        Some("Lounge light") => "Lounge",
+        _ => "Auto",
+    }
+}
+
+fn next_ambi_style(style: Option<&str>) -> &'static str {
+    match style {
+        Some("OFF") => "FOLLOW_VIDEO",
+        Some("FOLLOW_VIDEO") => "FOLLOW_AUDIO",
+        Some("FOLLOW_AUDIO") => "Lounge light",
+        _ => "OFF",
+    }
+}
+
+fn active_preset_name(theme: &Theme) -> &'static str {
+    PRESETS
+        .iter()
+        .find(|p| p.bg == theme.bg && p.btn == theme.btn)
+        .map(|p| p.name)
+        .unwrap_or("Custom")
+}
+
+/// Polished native-style Settings screen grouped into logical categories.
 fn settings_tab(
     ui: &mut Ui,
     pal: Pal,
@@ -1398,9 +1875,10 @@ fn settings_tab(
         SettingsView::Main => {}
     }
 
-    let (apps_supported, ambi_supported, ambi_style, screen_supported, screen_on) = {
+    let (connected, apps_supported, ambi_supported, ambi_style, screen_supported, screen_on) = {
         let sh = lock(&s.tv.shared);
         (
+            sh.connected,
             sh.apps_supported,
             sh.ambilight_supported,
             sh.ambi_style.clone(),
@@ -1408,117 +1886,239 @@ fn settings_tab(
             sh.screen_on,
         )
     };
-    let h = 46.0;
-    let tv = &s.tv;
 
-    section_label(ui, "Power & Screen");
-    ui.columns(3, |c| {
-        if pill_ex(&mut c[0], pal, "Wake TV", pal.btn, h, 14.5, true).clicked() {
-            tv.send(Cmd::Wake);
-        }
-        let is_off = screen_on == Some(false);
-        let (scr_lbl, scr_col) = if is_off {
-            ("Screen On", pal.yellow)
-        } else {
-            ("Screen Off", pal.btn)
-        };
-        if pill_ex(&mut c[1], pal, scr_lbl, scr_col, h, 14.5, screen_supported).clicked() {
-            tv.send(Cmd::SetScreen(is_off));
-        }
-        if pill_ex(&mut c[2], pal, "Watch TV", pal.btn, h, 14.5, true).clicked() {
-            tv.send(Cmd::Key("WatchTV".into()));
-        }
-    });
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
 
-    volume_slider(ui, pal, tv, &mut s.vol_drag, &mut s.vol_sent);
+            connected_device_card(ui, pal, s, connected);
 
-    if ambi_supported {
-        section_label(ui, "Ambilight");
-        ui.columns(4, |c| {
-            for (i, (label, style)) in [
-                ("Off", "OFF"),
-                ("Video", "FOLLOW_VIDEO"),
-                ("Audio", "FOLLOW_AUDIO"),
-                ("Lounge", "Lounge light"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let active = ambi_style.as_deref() == Some(style);
-                let fill = if active { pal.accent } else { pal.btn };
-                if pill_ex(&mut c[i], pal, label, fill, h, 14.5, true).clicked() {
-                    tv.send(Cmd::AmbiStyle(style));
+            // 1. Device & Connection
+            settings_section(ui, pal, "Device & Connection", |ui| {
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Tv,
+                    "Change TV",
+                    Some("Pair or switch to another TV"),
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    *go_setup = true;
                 }
-            }
-        });
-    }
+                settings_divider(ui);
 
-    section_label(ui, "TV Menus");
-    ui.columns(2, |c| {
-        if pill_ex(&mut c[0], pal, "TV Settings", pal.btn, h, 15.0, true).clicked() {
-            tv.send(Cmd::Key("Adjust".into()));
-        }
-        if pill_ex(&mut c[1], pal, "Picture Format", pal.btn, h, 15.0, true).clicked() {
-            tv.send(Cmd::Key("Viewmode".into()));
-        }
-    });
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Power,
+                    "Wake TV",
+                    Some("Send Wake-on-LAN signal"),
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    s.tv.send(Cmd::Wake);
+                }
 
-    section_label(ui, "Customize & Connection");
-    ui.columns(2, |c| {
-        let fav_lbl = format!("Quick apps ({}/{})", s.favs_cache.len(), QUICK_APPS);
-        if pill_ex(
-            &mut c[0],
-            pal,
-            &fav_lbl,
-            pal.btn,
-            h,
-            14.5,
-            apps_supported && !s.apps_cache.is_empty(),
-        )
-        .clicked()
-        {
-            s.settings_view = SettingsView::QuickApps;
-            s.favs_page = 0;
-        }
-        if pill_ex(&mut c[1], pal, "Theme & BG", pal.btn, h, 14.5, true).clicked() {
-            s.settings_view = SettingsView::Appearance;
-        }
-    });
-    ui.columns(2, |c| {
-        if pill_ex(
-            &mut c[0],
-            pal,
-            "Reload apps",
-            pal.btn,
-            h,
-            14.5,
-            apps_supported,
-        )
-        .clicked()
-        {
-            tv.send(Cmd::LoadApps {
-                refresh_icons: true,
+                if screen_supported {
+                    settings_divider(ui);
+                    let is_off = screen_on == Some(false);
+                    if settings_row(
+                        ui,
+                        pal,
+                        SettingsIcon::Screen,
+                        "Screen off",
+                        Some("Audio only with dark display"),
+                        RowTrailing::Switch(is_off),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        s.tv.send(Cmd::SetScreen(is_off));
+                    }
+                }
+
+                if ambi_supported {
+                    settings_divider(ui);
+                    let cur = ambi_label(ambi_style.as_deref());
+                    if settings_row(
+                        ui,
+                        pal,
+                        SettingsIcon::Ambilight,
+                        "Ambilight",
+                        Some("Tap to cycle mode"),
+                        RowTrailing::ValueChevron(cur),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        s.tv.send(Cmd::AmbiStyle(next_ambi_style(ambi_style.as_deref())));
+                    }
+                }
+
+                settings_divider(ui);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        volume_slider(ui, pal, &s.tv, &mut s.vol_drag, &mut s.vol_sent);
+                    });
+
+                settings_divider(ui);
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Broadcast,
+                    "Watch TV",
+                    None,
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    s.tv.send(Cmd::Key("WatchTV".into()));
+                }
+
+                settings_divider(ui);
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Sliders,
+                    "TV settings",
+                    None,
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    s.tv.send(Cmd::Key("Adjust".into()));
+                }
+
+                settings_divider(ui);
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Aspect,
+                    "Picture format",
+                    None,
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    s.tv.send(Cmd::Key("Viewmode".into()));
+                }
+
+                if apps_supported {
+                    settings_divider(ui);
+                    if settings_row(
+                        ui,
+                        pal,
+                        SettingsIcon::Refresh,
+                        "Reload apps",
+                        Some("Refresh TV app list and icons"),
+                        RowTrailing::Chevron,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        s.tv.send(Cmd::LoadApps {
+                            refresh_icons: true,
+                        });
+                    }
+                }
             });
-        }
-        if pill_ex(&mut c[1], pal, "Change TV", pal.btn, h, 14.5, true).clicked() {
-            *go_setup = true;
-        }
-    });
-    ui.columns(2, |c| {
-        let (hap_lbl, hap_col) = if tc.theme.haptics {
-            ("Haptics: On", pal.accent)
-        } else {
-            ("Haptics: Off", pal.btn)
-        };
-        if pill_ex(&mut c[0], pal, hap_lbl, hap_col, h, 14.5, true).clicked() {
-            tc.theme.haptics = !tc.theme.haptics;
-            crate::set_haptics_enabled(tc.theme.haptics);
-            let _ = tc.theme.save();
-        }
-        if pill_ex(&mut c[1], pal, "Privacy & ToS", pal.btn, h, 14.5, true).clicked() {
-            s.settings_view = SettingsView::Legal;
-        }
-    });
+
+            // 2. Personalization
+            settings_section(ui, pal, "Personalization", |ui| {
+                let preset_name = active_preset_name(tc.theme);
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Palette,
+                    "Theme & background",
+                    Some("Colors, accent, and custom photo"),
+                    RowTrailing::ValueChevron(preset_name),
+                    true,
+                )
+                .clicked()
+                {
+                    s.settings_view = SettingsView::Appearance;
+                }
+                settings_divider(ui);
+
+                let fav_count = format!("{} / {}", s.favs_cache.len(), QUICK_APPS);
+                let fav_enabled = apps_supported && !s.apps_cache.is_empty();
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Apps,
+                    "Quick apps",
+                    Some("Pin top 3 apps on Remote"),
+                    RowTrailing::ValueChevron(&fav_count),
+                    fav_enabled,
+                )
+                .clicked()
+                {
+                    s.settings_view = SettingsView::QuickApps;
+                    s.favs_page = 0;
+                }
+            });
+
+            // 3. Preferences
+            settings_section(ui, pal, "Preferences", |ui| {
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Haptics,
+                    "Haptic feedback",
+                    Some("Subtle vibration on button taps"),
+                    RowTrailing::Switch(tc.theme.haptics),
+                    true,
+                )
+                .clicked()
+                {
+                    tc.theme.haptics = !tc.theme.haptics;
+                    crate::set_haptics_enabled(tc.theme.haptics);
+                    let _ = tc.theme.save();
+                }
+            });
+
+            // 4. About
+            settings_section(ui, pal, "About", |ui| {
+                if settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Shield,
+                    "Privacy & terms",
+                    Some("Privacy policy, license, and disclaimer"),
+                    RowTrailing::Chevron,
+                    true,
+                )
+                .clicked()
+                {
+                    s.settings_view = SettingsView::Legal;
+                }
+                settings_divider(ui);
+
+                let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                settings_row(
+                    ui,
+                    pal,
+                    SettingsIcon::Info,
+                    "Version",
+                    Some("RemoteX · Source-Available"),
+                    RowTrailing::Value(&ver),
+                    false,
+                );
+            });
+
+            ui.add_space(4.0);
+        });
 }
 
 /// Draws the remote. Returns true when the user asked to go back to Setup.
